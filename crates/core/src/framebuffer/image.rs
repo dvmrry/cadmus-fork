@@ -1,6 +1,6 @@
-use super::{Framebuffer, UpdateMode};
+use super::{Framebuffer, Mask, UpdateMode};
 use crate::color::{Color, WHITE};
-use crate::geom::{Rectangle, lerp};
+use crate::geom::{Point, Rectangle, lerp};
 use anyhow::{Context, Error, format_err};
 #[cfg(all(test, target_os = "linux"))]
 use std::collections::HashMap;
@@ -33,6 +33,9 @@ pub(crate) fn set_wait_hook_for_test(
         .unwrap_or_else(|error| error.into_inner())
         .insert(token, Box::new(hook));
 }
+
+/// Largest difference between the components of a pixel that still reads as gray.
+const COLORLESS_SPREAD: u8 = 8;
 
 #[derive(Debug, Clone)]
 pub struct Pixmap {
@@ -135,6 +138,40 @@ impl Pixmap {
         Ok(buffer)
     }
 
+    /// Whether the pixmap stores one gray level per pixel.
+    pub fn is_grayscale(&self) -> bool {
+        self.samples == 1
+    }
+
+    /// Drops the color components of a pixmap that shows no color.
+    ///
+    /// Grayscale pages are a third of the size, faster to draw, and let a color
+    /// panel skip color processing. Small differences between components count
+    /// as gray: that is what compressed grayscale scans decode to.
+    pub fn into_grayscale_if_colorless(self) -> Pixmap {
+        if self.samples != 3 {
+            return self;
+        }
+        let pixels = self.data.as_chunks::<3>().0;
+        let colorless = pixels.chunks(self.width.max(1) as usize).all(|row| {
+            let spread = row.iter().fold(0, |spread, &[red, green, blue]| {
+                spread
+                    .max(red.abs_diff(green))
+                    .max(green.abs_diff(blue))
+                    .max(red.abs_diff(blue))
+            });
+            spread <= COLORLESS_SPREAD
+        });
+        if !colorless {
+            return self;
+        }
+        Pixmap {
+            samples: 1,
+            data: pixels.iter().map(|&[_, green, _]| green).collect(),
+            ..self
+        }
+    }
+
     #[inline]
     pub fn get_pixel(&self, x: u32, y: u32) -> Color {
         if self.data.is_empty() {
@@ -185,6 +222,41 @@ impl Framebuffer for Pixmap {
             let rgb = color.rgb();
             for (i, c) in self.data[addr..addr + 3].iter_mut().enumerate() {
                 *c = lerp(*c as f32, rgb[i] as f32, alpha) as u8;
+            }
+        }
+    }
+
+    fn draw_mask(&mut self, mask: &Mask, pt: Point, color: Color) {
+        if self.data.is_empty() {
+            return;
+        }
+        let samples = self.samples;
+        let width = self.width as i32;
+        let level = color.gray();
+        let rgb = color.rgb();
+        let components = if samples == 1 {
+            std::slice::from_ref(&level)
+        } else {
+            &rgb[..]
+        };
+        for (y, row) in (pt.y..).zip(mask.rows()) {
+            if y < 0 || y >= self.height as i32 {
+                continue;
+            }
+            for (x, &coverage) in (pt.x..).zip(row) {
+                if coverage == 0 || x < 0 || x >= width {
+                    continue;
+                }
+                let start = samples * (y * width + x) as usize;
+                let pixel = &mut self.data[start..start + samples];
+                if coverage == u8::MAX {
+                    pixel.copy_from_slice(components);
+                    continue;
+                }
+                let alpha = coverage as f32 / 255.0;
+                for (current, &target) in pixel.iter_mut().zip(components) {
+                    *current = lerp(*current as f32, target as f32, alpha) as u8;
+                }
             }
         }
     }

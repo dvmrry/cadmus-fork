@@ -27,7 +27,7 @@ use crate::document::{
 };
 use crate::font::installed_family_names;
 use crate::framebuffer::Framebuffer as _;
-use crate::framebuffer::{Pixmap, UpdateMode};
+use crate::framebuffer::{PageImage, Pixmap, UpdateMode};
 use crate::frontlight::Frontlight as _;
 use crate::frontlight::LightLevels;
 use crate::geom::{Axis, CycleDir, DiagDir, Dir, LinearDir, Region, halves};
@@ -5376,7 +5376,10 @@ impl View for Reader {
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, context), fields(rect = ?rect)))]
     fn render(&self, context: &mut AppContext, rect: Rectangle) {
         let (fb, dpi) = context.framebuffer_with_dpi();
-        fb.draw_rectangle(&rect, WHITE);
+        let single_chunk = self.chunks.len() == 1;
+        if !single_chunk {
+            fb.draw_rectangle(&rect, WHITE);
+        }
 
         for chunk in &self.chunks {
             let Resource {
@@ -5384,16 +5387,21 @@ impl View for Reader {
             } = self.cache[&chunk.location];
             let chunk_rect = chunk.frame - chunk.frame.min + chunk.position;
 
-            if let Some(region_rect) = rect.intersection(&chunk_rect) {
-                let chunk_frame = region_rect - chunk.position + chunk.frame.min;
-                let chunk_position = region_rect.min;
-                fb.draw_framed_pixmap_contrast(
+            let region_rect = rect.intersection(&chunk_rect);
+            if single_chunk && region_rect.is_none() {
+                fb.draw_rectangle(&rect, WHITE);
+            }
+
+            if let Some(region_rect) = region_rect {
+                let page = PageImage {
                     pixmap,
-                    &chunk_frame,
-                    chunk_position,
-                    self.contrast.exponent,
-                    self.contrast.gray,
-                );
+                    frame: region_rect - chunk.position + chunk.frame.min,
+                    position: region_rect.min,
+                    contrast_exponent: self.contrast.exponent,
+                    contrast_gray: self.contrast.gray,
+                };
+                let area = if single_chunk { rect } else { region_rect };
+                fb.draw_page(&area, WHITE, &page);
 
                 if let Some(rects) = self.noninverted_regions.get(&chunk.location) {
                     for r in rects {

@@ -1,10 +1,11 @@
+use super::blit::{ColorTiles, PixelOrder, Surface, margins};
 use super::linuxfb_sys::*;
 use super::mxcfb_sys::*;
 use super::transform::*;
-use super::{Framebuffer, UpdateMode};
+use super::{Framebuffer, PageImage, Pixmap, ToneCurve, UpdateMode, has_contrast, tone_curve};
 use crate::color::Color;
 use crate::device::linux::sys::{fb_fix_screeninfo, fb_var_screeninfo};
-use crate::geom::Rectangle;
+use crate::geom::{Point, Rectangle};
 use anyhow::{Context, Error};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -66,6 +67,7 @@ pub struct KoboFramebuffer1 {
     mark: u8,
     color_samples: usize,
     model: crate::device::kobo::Model,
+    color_tiles: ColorTiles,
 }
 
 unsafe impl Send for KoboFramebuffer1 {}
@@ -138,6 +140,7 @@ impl KoboFramebuffer1 {
                 mark,
                 color_samples,
                 model,
+                color_tiles: ColorTiles::new(var_info.xres, var_info.yres),
             })
         }
     }
@@ -153,7 +156,10 @@ impl KoboFramebuffer1 {
         mark: u8,
         color_samples: usize,
     ) -> Result<KoboFramebuffer1, Error> {
-        let file = OpenOptions::new().read(true).write(true).open("/dev/null")?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")?;
         let mut var_info = fb_var_screeninfo {
             xres: width,
             yres: height,
@@ -204,6 +210,7 @@ impl KoboFramebuffer1 {
             mark,
             color_samples,
             model: crate::device::kobo::Model::LibraColour,
+            color_tiles: ColorTiles::new(width, height),
         })
     }
 
@@ -222,15 +229,61 @@ impl KoboFramebuffer1 {
 
     fn refresh_var_info(&mut self) -> Result<(), Error> {
         self.var_info = var_screen_info(&self.file)?;
+        self.forget_colors();
         Ok(())
     }
+
+    /// Treats the whole screen as colored again, for example after a rotation
+    /// moved pixels around.
+    fn forget_colors(&mut self) {
+        self.color_tiles = ColorTiles::new(self.var_info.xres, self.var_info.yres);
+    }
+
+    /// The visible frame as rows of 32-bit pixels.
+    ///
+    /// Returns `None` when the pixel format is different or when a software
+    /// transform has to see each pixel's coordinates.
+    fn surface(&mut self) -> Option<Surface<'_>> {
+        if self.bytes_per_pixel != 4 || self.mark < 7 {
+            return None;
+        }
+        let offset = self.var_info.yoffset as usize * self.fix_info.line_length as usize
+            + self.var_info.xoffset as usize * self.bytes_per_pixel as usize;
+        let length = (self.fix_info.smem_len as usize).checked_sub(offset)?;
+        let data =
+            unsafe { slice::from_raw_parts_mut((self.frame as *mut u8).add(offset), length) };
+        let order = if self.red_index == 0 {
+            PixelOrder::Rgbx
+        } else {
+            PixelOrder::Bgrx
+        };
+        Some(Surface::new(
+            data,
+            self.fix_info.line_length as usize,
+            self.var_info.xres,
+            self.var_info.yres,
+            order,
+        ))
+    }
+
+    /// Whether the panel would run color processing for nothing on `rect`.
+    fn is_gray_on_color_panel(&self, rect: &Rectangle) -> bool {
+        self.mark >= 11 && self.color_samples > 1 && !self.color_tiles.any(rect)
+    }
+}
+
+fn is_gray([red, green, blue]: [u8; 3]) -> bool {
+    red == green && green == blue
 }
 
 #[async_trait::async_trait(?Send)]
 impl Framebuffer for KoboFramebuffer1 {
     fn set_pixel(&mut self, x: u32, y: u32, color: Color) {
-        let c = (self.transform)(x, y, color);
-        (self.set_pixel_rgb)(self, x, y, c.rgb());
+        let rgb = (self.transform)(x, y, color).rgb();
+        if !is_gray(rgb) {
+            self.color_tiles.mark_pixel(x, y);
+        }
+        (self.set_pixel_rgb)(self, x, y, rgb);
     }
 
     fn set_blended_pixel(&mut self, x: u32, y: u32, color: Color, alpha: f32) {
@@ -240,11 +293,85 @@ impl Framebuffer for KoboFramebuffer1 {
         }
         let background = Color::from_rgb(&(self.get_pixel_rgb)(self, x, y));
         let interp = background.lerp(color, alpha);
-        let c = (self.transform)(x, y, interp);
-        (self.set_pixel_rgb)(self, x, y, c.rgb());
+        let rgb = (self.transform)(x, y, interp).rgb();
+        if !is_gray(rgb) {
+            self.color_tiles.mark_pixel(x, y);
+        }
+        (self.set_pixel_rgb)(self, x, y, rgb);
+    }
+
+    fn draw_rectangle(&mut self, rect: &Rectangle, color: Color) {
+        let Some(mut surface) = self.surface() else {
+            draw_rectangle_by_pixel(self, rect, color);
+            return;
+        };
+        surface.fill(rect, color);
+        if is_gray(color.rgb()) {
+            self.color_tiles.clear(rect);
+        } else {
+            self.color_tiles.mark(rect);
+        }
+    }
+
+    fn draw_pixmap(&mut self, pixmap: &Pixmap, pt: Point) {
+        self.draw_framed_pixmap(pixmap, &pixmap.rect(), pt);
+    }
+
+    fn draw_framed_pixmap(&mut self, pixmap: &Pixmap, rect: &Rectangle, pt: Point) {
+        self.draw_framed_pixmap_contrast(pixmap, rect, pt, 1.0, 0.0);
+    }
+
+    fn draw_framed_pixmap_contrast(
+        &mut self,
+        pixmap: &Pixmap,
+        rect: &Rectangle,
+        pt: Point,
+        exponent: f32,
+        gray: f32,
+    ) {
+        let curve = has_contrast(exponent).then(|| tone_curve(exponent, gray));
+        let Some(mut surface) = self.surface() else {
+            draw_pixmap_by_pixel(self, pixmap, rect, pt, curve.as_ref());
+            return;
+        };
+        let Some(target) = surface.draw_pixmap(pixmap, rect, pt, curve.as_ref()) else {
+            return;
+        };
+        if pixmap.is_grayscale() {
+            self.color_tiles.clear(&target);
+        } else {
+            self.color_tiles.mark(&target);
+        }
+    }
+
+    fn draw_page(&mut self, rect: &Rectangle, background: Color, page: &PageImage) {
+        let target = page.frame - page.frame.min + page.position;
+        let covered = target.intersection(rect);
+        match covered {
+            Some(covered) if self.surface().is_some() && covered == target => {
+                for margin in margins(rect, &covered) {
+                    self.draw_rectangle(&margin, background);
+                }
+            }
+            _ => self.draw_rectangle(rect, background),
+        }
+        self.draw_framed_pixmap_contrast(
+            page.pixmap,
+            &page.frame,
+            page.position,
+            page.contrast_exponent,
+            page.contrast_gray,
+        );
+        if is_gray(background.rgb()) && page.pixmap.is_grayscale() {
+            self.color_tiles.clear(rect);
+        }
     }
 
     fn invert_region(&mut self, rect: &Rectangle) {
+        if let Some(mut surface) = self.surface() {
+            surface.invert(rect);
+            return;
+        }
         for y in rect.min.y..rect.max.y {
             for x in rect.min.x..rect.max.x {
                 let rgb = (self.get_pixel_rgb)(self, x as u32, y as u32);
@@ -255,6 +382,10 @@ impl Framebuffer for KoboFramebuffer1 {
     }
 
     fn shift_region(&mut self, rect: &Rectangle, drift: u8) {
+        if let Some(mut surface) = self.surface() {
+            surface.shift(rect, drift);
+            return;
+        }
         for y in rect.min.y..rect.max.y {
             for x in rect.min.x..rect.max.x {
                 let rgb = (self.get_pixel_rgb)(self, x as u32, y as u32);
@@ -276,11 +407,17 @@ impl Framebuffer for KoboFramebuffer1 {
         let mut flags = self.flags;
         let mut monochrome = self.monochrome;
         let mut dithered = self.dithered;
+        let gray_on_color_panel = self.is_gray_on_color_panel(rect);
+        let color_waveforms = mark >= 12 && color_samples > 1 && !gray_on_color_panel;
+
+        if gray_on_color_panel {
+            flags |= HWTCON_FLAG_CFA_SKIP;
+        }
 
         let (update_mode, mut waveform_mode) = match mode {
             UpdateMode::Gui => (UPDATE_MODE_PARTIAL, WAVEFORM_MODE_AUTO),
             UpdateMode::Partial => {
-                if mark >= 12 && color_samples > 1 && dithered {
+                if color_waveforms && dithered {
                     (UPDATE_MODE_FULL, HWTCON_WAVEFORM_MODE_GLRC16)
                 } else if mark >= 11 {
                     (UPDATE_MODE_PARTIAL, HWTCON_WAVEFORM_MODE_GLR16)
@@ -295,7 +432,7 @@ impl Framebuffer for KoboFramebuffer1 {
             }
             UpdateMode::Full => {
                 monochrome = false;
-                if mark >= 12 && color_samples > 1 && dithered {
+                if color_waveforms && dithered {
                     (UPDATE_MODE_FULL, HWTCON_WAVEFORM_MODE_GCC16)
                 } else {
                     (UPDATE_MODE_FULL, NTX_WFM_MODE_GC16)
@@ -556,6 +693,7 @@ impl Framebuffer for KoboFramebuffer1 {
 
         self.fix_info = fix_screen_info(&self.file)?;
         self.frame_size = (self.var_info.yres * self.fix_info.line_length) as libc::size_t;
+        self.forget_colors();
 
         info!(
             "Framebuffer rotation: {} -> {}.",
@@ -639,6 +777,34 @@ impl Drop for KoboFramebuffer1 {
     fn drop(&mut self) {
         unsafe {
             libc::munmap(self.frame, self.fix_info.smem_len as usize);
+        }
+    }
+}
+
+fn draw_rectangle_by_pixel(fb: &mut KoboFramebuffer1, rect: &Rectangle, color: Color) {
+    for y in rect.min.y..rect.max.y {
+        for x in rect.min.x..rect.max.x {
+            fb.set_pixel(x as u32, y as u32, color);
+        }
+    }
+}
+
+fn draw_pixmap_by_pixel(
+    fb: &mut KoboFramebuffer1,
+    pixmap: &Pixmap,
+    rect: &Rectangle,
+    pt: Point,
+    curve: Option<&ToneCurve>,
+) {
+    for y in rect.min.y..rect.max.y {
+        for x in rect.min.x..rect.max.x {
+            let color = pixmap.get_pixel(x as u32, y as u32);
+            let color = match curve {
+                Some(curve) => color.apply(|level| curve[level as usize]),
+                None => color,
+            };
+            let target = pt!(x, y) - rect.min + pt;
+            fb.set_pixel(target.x as u32, target.y as u32, color);
         }
     }
 }

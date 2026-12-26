@@ -1,3 +1,5 @@
+#[cfg(any(feature = "kobo", all(docsrs, target_os = "linux")))]
+mod blit;
 mod image;
 #[cfg(any(feature = "kobo", all(docsrs, target_os = "linux")))]
 mod ion_sys;
@@ -53,6 +55,72 @@ pub enum UpdateMode {
     Full,
     Fast,
     FastMono,
+}
+
+/// A rendered page and where to put it on screen.
+pub struct PageImage<'a> {
+    pub pixmap: &'a Pixmap,
+    /// Part of the pixmap to draw.
+    pub frame: Rectangle,
+    /// Where the top left corner of `frame` goes.
+    pub position: Point,
+    pub contrast_exponent: f32,
+    pub contrast_gray: f32,
+}
+
+/// An 8-bit coverage bitmap, such as a rasterised glyph.
+pub struct Mask<'a> {
+    data: &'a [u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+}
+
+impl<'a> Mask<'a> {
+    /// Wraps rows of `width` bytes that start `pitch` bytes apart.
+    ///
+    /// Returns `None` when `data` is too short for that shape.
+    pub fn new(data: &'a [u8], width: usize, height: usize, pitch: usize) -> Option<Mask<'a>> {
+        let needed = match height.checked_sub(1) {
+            Some(last_row) => last_row * pitch + width,
+            None => 0,
+        };
+        (pitch >= width && data.len() >= needed).then_some(Mask {
+            data,
+            width,
+            height,
+            pitch,
+        })
+    }
+
+    /// Rows from top to bottom.
+    pub fn rows(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+        (0..self.height).map(|y| &self.data[y * self.pitch..y * self.pitch + self.width])
+    }
+}
+
+/// Maps a component to its value after contrast adjustment.
+type ToneCurve = [u8; 256];
+
+/// Whether a contrast `exponent` changes anything.
+fn has_contrast(exponent: f32) -> bool {
+    (exponent - 1.0).abs() >= f32::EPSILON
+}
+
+/// Tabulates the reader's contrast curve, one entry per component value.
+fn tone_curve(exponent: f32, gray: f32) -> ToneCurve {
+    let rem_gray = 255.0 - gray;
+    let inv_exponent = 1.0 / exponent;
+    std::array::from_fn(|level| {
+        let c = level as f32;
+        if c < gray {
+            (gray * (c / gray).powf(exponent)) as u8
+        } else if c > gray {
+            (gray + rem_gray * ((c - gray) / rem_gray).powf(inv_exponent)) as u8
+        } else {
+            gray as u8
+        }
+    })
 }
 
 /// Drawing and e-ink update surface.
@@ -243,28 +311,50 @@ pub trait Framebuffer {
         exponent: f32,
         gray: f32,
     ) {
-        if (exponent - 1.0).abs() < f32::EPSILON {
+        if !has_contrast(exponent) {
             self.draw_framed_pixmap(pixmap, rect, pt);
             return;
         }
-        let rem_gray = 255.0 - gray;
-        let inv_exponent = 1.0 / exponent;
+        let curve = tone_curve(exponent, gray);
         for y in rect.min.y..rect.max.y {
             for x in rect.min.x..rect.max.x {
                 let px = x - rect.min.x + pt.x;
                 let py = y - rect.min.y + pt.y;
-                let raw_color = pixmap.get_pixel(x as u32, y as u32);
-                let color = raw_color.apply(|comp| {
-                    let c = comp as f32;
-                    if c < gray {
-                        (gray * (c / gray).powf(exponent)) as u8
-                    } else if c > gray {
-                        (gray + rem_gray * ((c - gray) / rem_gray).powf(inv_exponent)) as u8
-                    } else {
-                        gray as u8
-                    }
-                });
+                let color = pixmap
+                    .get_pixel(x as u32, y as u32)
+                    .apply(|level| curve[level as usize]);
                 self.set_pixel(px as u32, py as u32, color);
+            }
+        }
+    }
+
+    /// Fills `rect` with `background` and draws `page` over it.
+    ///
+    /// Implementations that write rows directly touch each pixel once, instead
+    /// of clearing the area that the page covers right after.
+    fn draw_page(&mut self, rect: &Rectangle, background: Color, page: &PageImage) {
+        self.draw_rectangle(rect, background);
+        self.draw_framed_pixmap_contrast(
+            page.pixmap,
+            &page.frame,
+            page.position,
+            page.contrast_exponent,
+            page.contrast_gray,
+        );
+    }
+
+    /// Blends an 8-bit coverage mask in `color`, with its top left corner at `pt`.
+    fn draw_mask(&mut self, mask: &Mask, pt: Point, color: Color) {
+        for (y, row) in mask.rows().enumerate() {
+            for (x, &coverage) in row.iter().enumerate() {
+                if coverage > 0 {
+                    self.set_blended_pixel(
+                        (pt.x + x as i32) as u32,
+                        (pt.y + y as i32) as u32,
+                        color,
+                        coverage as f32 / 255.0,
+                    );
+                }
             }
         }
     }
@@ -537,6 +627,31 @@ impl<T: Framebuffer + ?Sized> Framebuffer for Box<T> {
     }
     fn shift_region(&mut self, rect: &Rectangle, drift: u8) {
         (**self).shift_region(rect, drift);
+    }
+    fn draw_rectangle(&mut self, rect: &Rectangle, color: Color) {
+        (**self).draw_rectangle(rect, color);
+    }
+    fn draw_pixmap(&mut self, pixmap: &Pixmap, pt: Point) {
+        (**self).draw_pixmap(pixmap, pt);
+    }
+    fn draw_framed_pixmap(&mut self, pixmap: &Pixmap, rect: &Rectangle, pt: Point) {
+        (**self).draw_framed_pixmap(pixmap, rect, pt);
+    }
+    fn draw_framed_pixmap_contrast(
+        &mut self,
+        pixmap: &Pixmap,
+        rect: &Rectangle,
+        pt: Point,
+        exponent: f32,
+        gray: f32,
+    ) {
+        (**self).draw_framed_pixmap_contrast(pixmap, rect, pt, exponent, gray);
+    }
+    fn draw_page(&mut self, rect: &Rectangle, background: Color, page: &PageImage) {
+        (**self).draw_page(rect, background, page);
+    }
+    fn draw_mask(&mut self, mask: &Mask, pt: Point, color: Color) {
+        (**self).draw_mask(mask, pt, color);
     }
     fn update(&mut self, rect: &Rectangle, mode: UpdateMode) -> Result<u32, Error> {
         (**self).update(rect, mode)

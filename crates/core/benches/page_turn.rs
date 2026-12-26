@@ -21,7 +21,7 @@ use std::time::Duration;
 use cadmus_core::assets::DocumentationAssets;
 use cadmus_core::document::epub::EpubDocumentStatic;
 use cadmus_core::document::{Document, Location};
-use cadmus_core::framebuffer::{Framebuffer, KoboFramebuffer1, Pixmap, WHITE};
+use cadmus_core::framebuffer::{Framebuffer, KoboFramebuffer1, PageImage, Pixmap, WHITE};
 use cadmus_core::geom::{Point, Rectangle};
 use criterion::{Criterion, criterion_group, criterion_main};
 
@@ -31,10 +31,7 @@ const MARK: u8 = 13;
 const DPI: u16 = 300;
 
 fn screen() -> Box<dyn Framebuffer> {
-    Box::new(
-        KoboFramebuffer1::in_memory(WIDTH, HEIGHT, MARK, 3)
-            .expect("memory framebuffer"),
-    )
+    Box::new(KoboFramebuffer1::in_memory(WIDTH, HEIGHT, MARK, 3).expect("memory framebuffer"))
 }
 
 /// A page of thin dark strokes on white, roughly as dense as text.
@@ -70,6 +67,18 @@ fn compose(c: &mut Criterion) {
             b.iter(|| {
                 fb.draw_framed_pixmap_contrast(black_box(pixmap), &rect, rect.min, 2.0, 224.0)
             })
+        });
+    }
+    for (name, pixmap) in [("rgb", &color_page), ("gray", &gray_page)] {
+        let image = PageImage {
+            pixmap,
+            frame: rect,
+            position: rect.min,
+            contrast_exponent: 1.0,
+            contrast_gray: 224.0,
+        };
+        group.bench_function(format!("whole_turn_{name}"), |b| {
+            b.iter(|| fb.draw_page(&rect, WHITE, black_box(&image)))
         });
     }
     group.finish();

@@ -9,7 +9,7 @@ use crate::document::mupdf_sys::{
     FZ_LANG_UNSET, fz_lookup_noto_emoji_font, fz_lookup_noto_font, fz_lookup_noto_math_font,
     fz_lookup_noto_music_font, fz_lookup_noto_symbol1_font, fz_lookup_noto_symbol2_font,
 };
-use crate::framebuffer::Framebuffer;
+use crate::framebuffer::{Framebuffer, Mask};
 use crate::geom::{Point, Vec2};
 use crate::helpers::IsHidden;
 use anyhow::{Error, format_err};
@@ -1941,12 +1941,12 @@ impl Font {
                     pos + glyph.offset + pt!((*glyph_slot).bitmap_left, -(*glyph_slot).bitmap_top);
                 let bitmap = &(*glyph_slot).bitmap;
 
-                for y in 0..bitmap.rows as i32 {
-                    for x in 0..bitmap.width as i32 {
-                        let blackness = *bitmap.buffer.offset((bitmap.pitch * y + x) as isize);
-                        let alpha = blackness as f32 / 255.0;
-                        let pt = top_left + pt!(x, y);
-                        fb.set_blended_pixel(pt.x as u32, pt.y as u32, color, alpha);
+                let (width, height) = (bitmap.width as usize, bitmap.rows as usize);
+                let pitch = bitmap.pitch.max(0) as usize;
+                if !bitmap.buffer.is_null() && height > 0 {
+                    let coverage = std::slice::from_raw_parts(bitmap.buffer, pitch * height);
+                    if let Some(mask) = Mask::new(coverage, width, height, pitch) {
+                        fb.draw_mask(&mask, top_left, color);
                     }
                 }
 
