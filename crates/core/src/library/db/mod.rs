@@ -1,4 +1,5 @@
 pub mod conversion;
+mod listing;
 pub mod models;
 
 use crate::db::Database;
@@ -19,12 +20,14 @@ use conversion::{
 use models::TocEntryRow;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sqlx::AssertSqlSafe;
-use sqlx::sqlite::SqlitePool;
+use sqlx::Row as _;
+use sqlx::sqlite::{SqlitePool, SqliteRow};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+pub(super) use listing::Field;
 pub use models::{BookHandle, PathUpdate};
 
 /// The seven writes of an import flush, applied in one transaction.
@@ -1010,141 +1013,17 @@ impl Db {
         Ok(count as usize)
     }
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(skip(self, prefix), fields(library_id))
-    )]
-    pub async fn list_books_under_prefix(
-        &self,
-        library_id: i64,
-        prefix: &Path,
-    ) -> Result<Vec<Info>, Error> {
-        let prefix =
-            (!prefix.as_os_str().is_empty()).then(|| prefix.to_string_lossy().into_owned());
-
-        let rows: Vec<StoredBookRow> = sqlx::query_as!(
-            StoredBookRow,
-            r#"
-                SELECT
-                    fingerprint as "fingerprint: Fp",
-                    title,
-                    subtitle,
-                    year,
-                    language,
-                    publisher,
-                    series,
-                    edition,
-                    volume,
-                    number,
-                    identifier,
-                    file_path,
-                    absolute_path,
-                    file_kind              AS "file_kind!: OptionalFileExtension",
-                    file_size,
-                    added_at              as "added_at: UnixTimestamp",
-                    opened                as "opened?: UnixTimestamp",
-                    current_page          as "current_page?: i64",
-                    pages_count           as "pages_count?: i64",
-                    finished              as "finished?: i64",
-                    dithered              as "dithered?: i64",
-                    zoom_mode             as "zoom_mode?: String",
-                    scroll_mode           as "scroll_mode?: String",
-                    page_offset_x         as "page_offset_x?: i64",
-                    page_offset_y         as "page_offset_y?: i64",
-                    rotation              as "rotation?: i64",
-                    cropping_margins_json as "cropping_margins_json?: String",
-                    margin_width          as "margin_width?: i64",
-                    screen_margin_width   as "screen_margin_width?: i64",
-                    font_family           as "font_family?: String",
-                    font_size             as "font_size?: f64",
-                    text_align            as "text_align?: String",
-                    line_height           as "line_height?: f64",
-                    contrast_exponent     as "contrast_exponent?: f64",
-                    contrast_gray         as "contrast_gray?: f64",
-                    page_names_json       as "page_names_json?: String",
-                    bookmarks_json        as "bookmarks_json?: String",
-                    annotations_json      as "annotations_json?: String",
-                    authors               as "authors?: String",
-                    categories            as "categories?: String"
-                FROM library_books_full_info
-                WHERE library_id = ?1
-                  AND status = 'active'
-                  AND file_path != ''
-                  AND (?2 IS NULL OR file_path = ?2 OR file_path LIKE (?2 || '/%'))
-                "#,
-            library_id,
-            prefix,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.into_iter()
-            .map(|row| Self::stored_book_row_to_info(row, None))
-            .collect()
-    }
-
     pub async fn most_recently_opened_reading_book(
         &self,
         library_id: i64,
     ) -> Result<Option<Info>, Error> {
-        let row: Option<StoredBookRow> = sqlx::query_as!(
-            StoredBookRow,
-            r#"
-                SELECT
-                    fingerprint as "fingerprint: Fp",
-                    title,
-                    subtitle,
-                    year,
-                    language,
-                    publisher,
-                    series,
-                    edition,
-                    volume,
-                    number,
-                    identifier,
-                    file_path,
-                    absolute_path,
-                    file_kind              AS "file_kind!: OptionalFileExtension",
-                    file_size,
-                    added_at              as "added_at: UnixTimestamp",
-                    opened                as "opened?: UnixTimestamp",
-                    current_page          as "current_page?: i64",
-                    pages_count           as "pages_count?: i64",
-                    finished              as "finished?: i64",
-                    dithered              as "dithered?: i64",
-                    zoom_mode             as "zoom_mode?: String",
-                    scroll_mode           as "scroll_mode?: String",
-                    page_offset_x         as "page_offset_x?: i64",
-                    page_offset_y         as "page_offset_y?: i64",
-                    rotation              as "rotation?: i64",
-                    cropping_margins_json as "cropping_margins_json?: String",
-                    margin_width          as "margin_width?: i64",
-                    screen_margin_width   as "screen_margin_width?: i64",
-                    font_family           as "font_family?: String",
-                    font_size             as "font_size?: f64",
-                    text_align            as "text_align?: String",
-                    line_height           as "line_height?: f64",
-                    contrast_exponent     as "contrast_exponent?: f64",
-                    contrast_gray         as "contrast_gray?: f64",
-                    page_names_json       as "page_names_json?: String",
-                    bookmarks_json        as "bookmarks_json?: String",
-                    annotations_json      as "annotations_json?: String",
-                    authors               as "authors?: String",
-                    categories            as "categories?: String"
-                FROM library_books_full_info
-                WHERE library_id = ?1
-                  AND status = 'active'
-                  AND finished = 0
-                  AND opened IS NOT NULL
-                ORDER BY opened DESC
-                LIMIT 1
-                "#,
-            library_id,
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        let row: Option<StoredBookRow> =
+            sqlx::query_as(AssertSqlSafe(listing::last_opened_unfinished()))
+                .bind(library_id)
+                .fetch_optional(&self.pool)
+                .await?;
 
-        row.map(|r| Self::stored_book_row_to_info(r, None))
+        row.map(|row| Self::stored_book_row_to_info(row, None))
             .transpose()
     }
 
@@ -1526,8 +1405,8 @@ impl Db {
     /// Shelf-visible listings exclude rows whose `file_path` is empty (see also
     /// [`get_all_books`](Self::get_all_books) and [`count_books`](Self::count_books)).
     ///
-    /// Uses untyped `sqlx::query_as` so the `ORDER BY` column can be selected
-    /// dynamically.
+    /// Only the books of the page are assembled, so the cost barely depends on
+    /// how large the library is.
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
     pub async fn page_books(
         &self,
@@ -1538,123 +1417,154 @@ impl Db {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Info>, i64), Error> {
-        let prefix_str =
+        let prefix =
             (!prefix.as_os_str().is_empty()).then(|| prefix.to_string_lossy().into_owned());
+        let order = listing::order(sort_method, reverse);
 
-        let dir = if reverse { "DESC" } else { "ASC" };
-        let order_expr = match sort_method {
-            SortMethod::Title => format!("sort_title {dir}"),
-            SortMethod::Author => format!("sort_author {dir}"),
-            SortMethod::FilePath => format!("sort_filepath {dir}"),
-            SortMethod::FileName => format!("sort_filename {dir}"),
-            SortMethod::Series => format!("sort_series {dir}"),
-            // Status: Finished(0) < New(1) < Reading(2), tiebreak by most-recently used.
-            // The COALESCE falls back to added_at for New books that have no opened timestamp.
-            SortMethod::Status => format!(
-                "CASE WHEN finished = 1 THEN 0 WHEN finished = 0 THEN 2 ELSE 1 END {dir}, \
-                 COALESCE(opened, added_at) {dir}"
-            ),
-            // Progress: Finished(0) < New(1) < Reading(progress fraction 0→1).
-            SortMethod::Progress => format!(
-                "CASE WHEN finished = 1 THEN 0 WHEN finished IS NULL THEN 1 ELSE 2 END {dir}, \
-                 CASE WHEN finished = 0 \
-                      THEN CAST(current_page AS REAL) / CAST(NULLIF(pages_count, 0) AS REAL) \
-                      ELSE NULL END {dir}"
-            ),
-            SortMethod::Opened => format!("opened {dir}"),
-            SortMethod::Added => format!("added_at {dir}"),
-            SortMethod::Year => format!("year {dir}"),
-            SortMethod::Size => format!("file_size {dir}"),
-            SortMethod::Kind => format!("file_kind {dir}"),
-            SortMethod::Pages => format!("pages_count {dir}"),
-        };
-
-        let data_sql = format!(
-            r#"
-            SELECT
-                fingerprint,
-                title,
-                subtitle,
-                year,
-                language,
-                publisher,
-                series,
-                edition,
-                volume,
-                number,
-                identifier,
-                file_path,
-                absolute_path,
-                file_kind,
-                file_size,
-                added_at,
-                opened,
-                current_page,
-                pages_count,
-                finished,
-                dithered,
-                zoom_mode,
-                scroll_mode,
-                page_offset_x,
-                page_offset_y,
-                rotation,
-                cropping_margins_json,
-                margin_width,
-                screen_margin_width,
-                font_family,
-                font_size,
-                text_align,
-                line_height,
-                contrast_exponent,
-                contrast_gray,
-                page_names_json,
-                bookmarks_json,
-                annotations_json,
-                authors,
-                categories
-            FROM library_books_full_info
-            WHERE library_id = ?
-              AND status = 'active'
-              AND file_path != ''
-              AND (? IS NULL OR file_path = ? OR file_path LIKE (? || '/%'))
-            ORDER BY {order_expr}
-            LIMIT ? OFFSET ?
-            "#
-        );
-
-        let total: i64 = sqlx::query_scalar!(
-            r#"
-                SELECT COUNT(*)
-                FROM library_books_full_info
-                WHERE library_id = ?
-                  AND status = 'active'
-                  AND file_path != ''
-                  AND (? IS NULL OR file_path = ? OR file_path LIKE (? || '/%'))
-                "#,
-            library_id,
-            prefix_str,
-            prefix_str,
-            prefix_str,
-        )
-        .fetch_one(&self.pool)
-        .await?;
-
-        let rows: Vec<StoredBookRow> = sqlx::query_as(AssertSqlSafe(data_sql.as_str()))
+        let total = sqlx::query_scalar(AssertSqlSafe(listing::count()))
             .bind(library_id)
-            .bind(&prefix_str)
-            .bind(&prefix_str)
-            .bind(&prefix_str)
+            .bind(&prefix)
+            .fetch_one(&self.pool)
+            .await?;
+
+        let rows: Vec<StoredBookRow> = sqlx::query_as(AssertSqlSafe(listing::page(&order)))
+            .bind(library_id)
+            .bind(&prefix)
             .bind(limit)
             .bind(offset)
             .fetch_all(&self.pool)
             .await?;
 
-        let books: Result<Vec<Info>, Error> = rows
-            .into_iter()
-            .map(|row| Self::stored_book_row_to_info(row, None))
-            .collect();
+        Ok((Self::rows_to_infos(rows)?, total))
+    }
 
-        Ok((books?, total))
+    /// Lists every shelf-visible book under `prefix`, in the order of
+    /// [`page_books`](Self::page_books).
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
+    pub(super) async fn list_books(
+        &self,
+        library_id: i64,
+        prefix: &Path,
+        sort_method: SortMethod,
+        reverse: bool,
+    ) -> Result<Vec<Info>, Error> {
+        let prefix =
+            (!prefix.as_os_str().is_empty()).then(|| prefix.to_string_lossy().into_owned());
+        let order = listing::order(sort_method, reverse);
+
+        let rows: Vec<StoredBookRow> = sqlx::query_as(AssertSqlSafe(listing::all(&order)))
+            .bind(library_id)
+            .bind(&prefix)
+            .fetch_all(&self.pool)
+            .await?;
+
+        Self::rows_to_infos(rows)
+    }
+
+    /// Reads the fingerprint and `fields` of every shelf-visible book under
+    /// `prefix`, in the order of [`page_books`](Self::page_books).
+    ///
+    /// Copying columns out of SQLite dominates the cost of looking at a whole
+    /// library, so this suits searches. Everything not asked for is left at its
+    /// default; use [`books_by_fingerprints`](Self::books_by_fingerprints) for
+    /// the books that end up being shown.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self)))]
+    pub(super) async fn scan_books(
+        &self,
+        library_id: i64,
+        prefix: &Path,
+        sort_method: SortMethod,
+        reverse: bool,
+        fields: &[Field],
+    ) -> Result<Vec<Info>, Error> {
+        let prefix =
+            (!prefix.as_os_str().is_empty()).then(|| prefix.to_string_lossy().into_owned());
+        let order = listing::order(sort_method, reverse);
+
+        sqlx::query(AssertSqlSafe(listing::scan(&order, fields)))
+            .bind(library_id)
+            .bind(&prefix)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| Self::scanned_row_to_info(row, fields))
+            .collect()
+    }
+
+    /// Reads the columns of [`listing::scan`] in the order it selects them.
+    fn scanned_row_to_info(row: &SqliteRow, fields: &[Field]) -> Result<Info, Error> {
+        let mut info = Info {
+            fp: Some(row.try_get(0)?),
+            ..Default::default()
+        };
+        let mut column = 1;
+        for field in fields {
+            match field {
+                Field::Title => info.title = row.try_get(column)?,
+                Field::Subtitle => info.subtitle = row.try_get(column)?,
+                Field::Author => info.author = Self::extract_authors(row.try_get(column)?),
+                Field::Year => info.year = row.try_get(column)?,
+                Field::Language => info.language = row.try_get(column)?,
+                Field::Publisher => info.publisher = row.try_get(column)?,
+                Field::Series => info.series = row.try_get(column)?,
+                Field::Edition => info.edition = row.try_get(column)?,
+                Field::Volume => info.volume = row.try_get(column)?,
+                Field::Number => info.number = row.try_get(column)?,
+                Field::Path => {
+                    info.file.path = PathBuf::from(row.try_get::<String, _>(column)?);
+                }
+                Field::Added => info.added = row.try_get::<UnixTimestamp, _>(column)?.into(),
+                Field::ReadingState => {
+                    let opened: Option<UnixTimestamp> = row.try_get(column)?;
+                    let finished: Option<i64> = row.try_get(column + 1)?;
+                    info.reader = opened.map(|opened| ReaderInfo {
+                        opened: opened.into(),
+                        finished: finished == Some(1),
+                        ..Default::default()
+                    });
+                    column += 1;
+                }
+                Field::Marks => {
+                    let bookmarks: Option<String> = row.try_get(column)?;
+                    let annotations: Option<String> = row.try_get(column + 1)?;
+                    if let Some(reader) = info.reader.as_mut() {
+                        reader.bookmarks = Self::parse_bookmarks(bookmarks.as_ref());
+                        reader.annotations = Self::parse_annotations(annotations.as_ref());
+                    }
+                    column += 1;
+                }
+            }
+            column += 1;
+        }
+        Ok(info)
+    }
+
+    /// Fetches complete books, except for their tables of contents, in the
+    /// order of `fps`. Unknown fingerprints are skipped.
+    #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, fps), fields(library_id, count = fps.len())))]
+    pub(super) async fn books_by_fingerprints(
+        &self,
+        library_id: i64,
+        fps: &[Fp],
+    ) -> Result<Vec<Info>, Error> {
+        if fps.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let fps = serde_json::to_string(&fps.iter().map(Fp::to_string).collect::<Vec<_>>())?;
+        let rows: Vec<StoredBookRow> = sqlx::query_as(AssertSqlSafe(listing::by_fingerprint()))
+            .bind(library_id)
+            .bind(fps)
+            .fetch_all(&self.pool)
+            .await?;
+
+        Self::rows_to_infos(rows)
+    }
+
+    fn rows_to_infos(rows: Vec<StoredBookRow>) -> Result<Vec<Info>, Error> {
+        rows.into_iter()
+            .map(|row| Self::stored_book_row_to_info(row, None))
+            .collect()
     }
 
     #[cfg_attr(
@@ -3570,7 +3480,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_books_under_prefix() {
+    async fn test_list_books() {
         let (_db, libdb) = create_test_db().await;
         let library_id =
             register_test_library(&libdb, "/tmp/test_library_prefix_books", "Prefix Books").await;
@@ -3605,13 +3515,13 @@ mod tests {
             .expect("failed to insert book 3");
 
         let root_books = libdb
-            .list_books_under_prefix(library_id, Path::new(""))
+            .list_books(library_id, Path::new(""), SortMethod::FilePath, false)
             .await
             .expect("root listing failed");
         assert_eq!(root_books.len(), 3);
 
         let dir1_books = libdb
-            .list_books_under_prefix(library_id, Path::new("dir1"))
+            .list_books(library_id, Path::new("dir1"), SortMethod::FilePath, false)
             .await
             .expect("dir1 listing failed");
         let dir1_paths: BTreeSet<PathBuf> =
@@ -3625,7 +3535,12 @@ mod tests {
         );
 
         let exact_book = libdb
-            .list_books_under_prefix(library_id, Path::new("dir2/book3.pdf"))
+            .list_books(
+                library_id,
+                Path::new("dir2/book3.pdf"),
+                SortMethod::FilePath,
+                false,
+            )
             .await
             .expect("exact listing failed");
         assert_eq!(exact_book.len(), 1);

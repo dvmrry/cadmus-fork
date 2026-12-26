@@ -164,6 +164,11 @@ name = "page_turn"
 harness = false
 required-features = ["kobo", "bench"]
 
+[[bench]]
+name = "library"
+harness = false
+required-features = ["bench"]
+
 [build-dependencies]
 anyhow = "1.0.105"
 blake3 = "1.8.9"

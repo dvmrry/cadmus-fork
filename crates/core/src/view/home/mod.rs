@@ -431,56 +431,59 @@ impl Home {
         rq: &mut RenderQueue,
         context: &mut AppContext,
     ) {
-        let max_lines = {
-            let shelf = self
-                .child(self.shelf_index)
-                .downcast_ref::<Shelf>()
-                .unwrap();
-            shelf.max_lines
-        };
-
         if reset_page {
             self.current_page = 0;
         }
 
-        let page_result = (context.library.page(
-            &self.current_directory,
-            self.query.as_ref(),
-            self.current_page,
-            max_lines,
-        ))
-        .await
-        .map_err(|e| error!(error = %e, "failed to refresh visibles"))
-        .ok();
+        let max_lines = self.shelf_lines(context);
+        self.load_current_page(max_lines, context).await;
 
-        if let Some(page_result) = page_result {
-            self.total_count = page_result.total_count;
-            self.pages_count = self.total_count.div_ceil(max_lines);
-
-            let previous_page = self.current_page;
-            if self.current_page >= self.pages_count && self.pages_count > 0 {
-                self.current_page = self.pages_count.saturating_sub(1);
-            }
-
-            self.current_page_books = if self.current_page != previous_page {
-                (context.library.page(
-                    &self.current_directory,
-                    self.query.as_ref(),
-                    self.current_page,
-                    max_lines,
-                ))
-                .await
-                .map(|result| result.books)
-                .unwrap_or_default()
-            } else {
-                page_result.books
-            };
+        if self.current_page >= self.pages_count && self.pages_count > 0 {
+            self.current_page = self.pages_count - 1;
+            self.load_current_page(max_lines, context).await;
         }
 
         if update {
-            self.update_shelf(false, rq, context).await;
+            self.show_current_page(rq, context).await;
             self.update_bottom_bar(rq, context);
         }
+    }
+
+    /// Number of books that fit on the shelf at its current size.
+    fn shelf_lines(&self, context: &AppContext) -> usize {
+        let dpi = context.device.dpi();
+        let big_height = scale_by_dpi(BIG_BAR_HEIGHT, dpi) as i32;
+        let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
+        let shelf = self.children[self.shelf_index].rect();
+        ((shelf.height() as i32 + thickness) / big_height) as usize
+    }
+
+    /// Fetches the books of the current page and how many there are in total.
+    async fn load_current_page(&mut self, max_lines: usize, context: &AppContext) {
+        let page_result = context
+            .library
+            .page(
+                &self.current_directory,
+                self.query.as_ref(),
+                self.current_page,
+                max_lines,
+            )
+            .await
+            .map_err(|e| error!(error = %e, "failed to load shelf page"))
+            .unwrap_or_default();
+        self.total_count = page_result.total_count;
+        self.pages_count = self.total_count.div_ceil(max_lines);
+        self.current_page_books = page_result.books;
+    }
+
+    /// Puts the already fetched books of the current page on the shelf.
+    async fn show_current_page(&mut self, rq: &mut RenderQueue, context: &AppContext) {
+        self.children[self.shelf_index]
+            .as_mut()
+            .downcast_mut::<Shelf>()
+            .unwrap()
+            .update(&self.current_page_books, rq, context)
+            .await;
     }
 
     async fn update_first_column(&mut self, rq: &mut RenderQueue, context: &mut AppContext) {
@@ -521,16 +524,13 @@ impl Home {
         rq: &mut RenderQueue,
         context: &mut AppContext,
     ) {
-        let dpi = context.device.dpi();
-        let big_height = scale_by_dpi(BIG_BAR_HEIGHT, dpi) as i32;
-        let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
-        let shelf = self.children[self.shelf_index]
-            .as_mut()
-            .downcast_mut::<Shelf>()
-            .unwrap();
-        let max_lines = ((shelf.rect.height() as i32 + thickness) / big_height) as usize;
+        let max_lines = self.shelf_lines(context);
 
         if was_resized {
+            let shelf = self.children[self.shelf_index]
+                .as_ref()
+                .downcast_ref::<Shelf>()
+                .unwrap();
             let page_position = if self.total_count == 0 {
                 0.0
             } else {
@@ -548,28 +548,8 @@ impl Home {
             self.current_page = (page_guess as usize).min(self.pages_count.saturating_sub(1));
         }
 
-        match (context.library.page(
-            &self.current_directory,
-            self.query.as_ref(),
-            self.current_page,
-            max_lines,
-        ))
-        .await
-        {
-            Ok(page_result) => {
-                self.total_count = page_result.total_count;
-                self.pages_count = self.total_count.div_ceil(max_lines);
-                self.current_page_books = page_result.books;
-            }
-            Err(e) => {
-                error!(error = %e, "failed to update shelf page");
-                self.total_count = 0;
-                self.pages_count = 0;
-                self.current_page_books.clear();
-            }
-        }
-
-        shelf.update(&self.current_page_books, rq, context).await;
+        self.load_current_page(max_lines, context).await;
+        self.show_current_page(rq, context).await;
     }
 
     fn update_top_bar(&mut self, search_visible: bool, rq: &mut RenderQueue) {
