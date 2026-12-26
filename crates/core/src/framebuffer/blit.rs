@@ -270,16 +270,6 @@ impl ColorTiles {
     }
 }
 
-/// The parts of `outer` that `inner` does not cover, as up to four rectangles.
-pub(super) fn margins(outer: &Rectangle, inner: &Rectangle) -> [Rectangle; 4] {
-    [
-        rect![outer.min.x, outer.min.y, outer.max.x, inner.min.y],
-        rect![outer.min.x, inner.min.y, inner.min.x, inner.max.y],
-        rect![inner.max.x, inner.min.y, outer.max.x, inner.max.y],
-        rect![outer.min.x, inner.max.y, outer.max.x, outer.max.y],
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,7 +374,7 @@ mod tests {
         let outer = rect![0, 0, 20, 20];
         let inner = rect![3, 4, 15, 18];
         let mut hits = [[0u8; 20]; 20];
-        for part in margins(&outer, &inner).iter().chain([&inner]) {
+        for part in outer.around(&inner).iter().chain([&inner]) {
             for y in part.min.y..part.max.y {
                 for x in part.min.x..part.max.x {
                     hits[y as usize][x as usize] += 1;

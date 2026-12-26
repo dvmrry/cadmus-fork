@@ -6,8 +6,10 @@
 //! pick the wanted books first, and collect authors and categories only for
 //! those.
 //!
-//! Sort columns and column lists cannot be bound as parameters, so the
-//! statements are assembled here from fixed parts. Values are always bound.
+//! Sort columns and column lists cannot be bound as parameters, so the typed
+//! SQLx macros cannot represent these statements. They are assembled here from
+//! fixed parts, which also keeps every listing on the same columns. Values are
+//! always bound.
 
 use crate::metadata::{BookQuery, SortMethod};
 
@@ -143,15 +145,6 @@ pub(super) fn order(sort_method: SortMethod, reverse: bool) -> String {
         SortMethod::Pages => format!("rs.pages_count {dir}"),
     };
     format!("{terms}, lb.book_fingerprint")
-}
-
-/// Counts the visible books.
-pub(super) fn count() -> String {
-    format!(
-        "SELECT COUNT(*) \
-         FROM library_books lb INNER JOIN books b ON b.fingerprint = lb.book_fingerprint \
-         WHERE {VISIBLE}"
-    )
 }
 
 /// Loads one page of the visible books. Binds the limit as `?3` and the offset

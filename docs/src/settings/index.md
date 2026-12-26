@@ -533,6 +533,20 @@ inverted = 2
 # cbz = { regular = 1, inverted = 1 }
 ```
 
+### `reader.fast-page-turns`
+
+✏️
+
+When you turn pages in quick succession, Cadmus shows each page as a quick
+black-and-white draft and redraws it in full quality once you stop for a
+moment. Set this to `false` to draw every page in full quality. Default is
+`true`.
+
+```toml
+[reader]
+fast-page-turns = true
+```
+
 ## Libraries
 
 ✏️

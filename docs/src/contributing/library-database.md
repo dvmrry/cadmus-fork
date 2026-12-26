@@ -85,6 +85,15 @@ the file has not changed, Cadmus can skip re-fingerprinting and metadata
 extraction. If the file is new or changed, Cadmus updates the canonical book row
 and any derived data collected during import.
 
+## Listing Books
+
+The `library_books_full_info` view joins and groups every book, so it suits
+looking up one book but not listing a library. The statements in
+`crates/core/src/library/db/listing.rs` read the tables directly: they pick the
+books of a page first and assemble only those. A search reads only the columns
+that its query looks at, then loads the books it shows. Use these when adding a
+screen that lists books.
+
 ## What Goes Where
 
 Use these rules when adding or reviewing library database changes:

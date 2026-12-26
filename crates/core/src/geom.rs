@@ -572,6 +572,16 @@ impl fmt::Display for Rectangle {
 }
 
 impl Rectangle {
+    /// The parts of this rectangle that `inner` does not cover.
+    pub(crate) fn around(&self, inner: &Rectangle) -> [Rectangle; 4] {
+        [
+            rect![self.min.x, self.min.y, self.max.x, inner.min.y],
+            rect![self.min.x, inner.min.y, inner.min.x, inner.max.y],
+            rect![inner.max.x, inner.min.y, self.max.x, inner.max.y],
+            rect![self.min.x, inner.max.y, self.max.x, self.max.y],
+        ]
+    }
+
     /// The coordinates of every pixel, row by row.
     pub(crate) fn pixels(&self) -> impl Iterator<Item = (i32, i32)> + use<> {
         let Rectangle { min, max } = *self;

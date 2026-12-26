@@ -54,4 +54,4 @@ Details:
 
 Shared reader options live under `[reader]` in
 [Settings](../settings/index.md#reader), including what happens when you finish
-a book, touch gestures, and screen refresh rates.
+a book, touch gestures, fast page turns, and screen refresh rates.

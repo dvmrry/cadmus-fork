@@ -428,7 +428,7 @@ pub trait Framebuffer {
             match part.intersection(&inner) {
                 Some(filled) => {
                     self.draw_rectangle(&filled, fill);
-                    for edge in blit::margins(part, &filled) {
+                    for edge in part.around(&filled) {
                         self.draw_rectangle(&edge, border.color);
                     }
                 }

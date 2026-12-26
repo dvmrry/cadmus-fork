@@ -1,4 +1,4 @@
-use super::blit::{ColorTiles, PixelOrder, Surface, margins};
+use super::blit::{ColorTiles, PixelOrder, Surface};
 use super::linuxfb_sys::*;
 use super::mxcfb_sys::*;
 use super::transform::*;
@@ -349,7 +349,7 @@ impl Framebuffer for KoboFramebuffer1 {
         let covered = target.intersection(rect);
         match covered {
             Some(covered) if self.surface().is_some() && covered == target => {
-                for margin in margins(rect, &covered) {
+                for margin in rect.around(&covered) {
                     self.draw_rectangle(&margin, background);
                 }
             }

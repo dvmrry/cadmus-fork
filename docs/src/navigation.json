@@ -93,7 +93,8 @@
             {
               "page": "contributing/benchmarks/results.md",
               "children": [
-                "contributing/benchmarks/results/eink-update-libra-colour.md"
+                "contributing/benchmarks/results/eink-update-libra-colour.md",
+                "contributing/benchmarks/results/page-turn-and-library.md"
               ]
             }
           ]

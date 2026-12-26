@@ -77,6 +77,27 @@ Open `target/kobo-bench/<name>/criterion/report/index.html` afterwards.
 The benchmark binary runs on the Kobo, away from the source tree. The rules for
 fixtures and scratch data are in `crates/core/benches/AGENTS.md`.
 
+## Page turn and library benchmarks
+
+`page_turn` measures the CPU work of a page turn: rendering a page and drawing
+it into the framebuffer, along with menus, keys, and highlights. It draws into
+memory in the format of a Libra Colour, so it also runs on the host. Set
+`CADMUS_BENCH_INSTALL_DIR` to a directory with a `fonts` folder to include page
+rendering; the default is the workspace root. It needs the `kobo` feature:
+
+```sh
+cargo bench -p cadmus-core --features kobo,bench --bench page_turn
+```
+
+`library` measures what the home screen waits for in a library of 2000
+generated books: a page of books, a search, and the covers of one page.
+
+```sh
+cargo bench -p cadmus-core --features kobo,bench --bench library
+```
+
+Measured results are in [Results](benchmarks/results.md).
+
 ## E-ink update benchmark
 
 `eink_update` measures raw panel update latency on a Kobo: the time from update

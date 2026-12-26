@@ -1421,11 +1421,21 @@ impl Db {
             (!prefix.as_os_str().is_empty()).then(|| prefix.to_string_lossy().into_owned());
         let order = listing::order(sort_method, reverse);
 
-        let total = sqlx::query_scalar(AssertSqlSafe(listing::count()))
-            .bind(library_id)
-            .bind(&prefix)
-            .fetch_one(&self.pool)
-            .await?;
+        let total = sqlx::query_scalar!(
+            r#"
+                SELECT COUNT(*)
+                FROM library_books lb
+                INNER JOIN books b ON b.fingerprint = lb.book_fingerprint
+                WHERE lb.library_id = ?1
+                  AND b.status = 'active'
+                  AND lb.file_path != ''
+                  AND (?2 IS NULL OR lb.file_path = ?2 OR lb.file_path LIKE (?2 || '/%'))
+                "#,
+            library_id,
+            prefix,
+        )
+        .fetch_one(&self.pool)
+        .await?;
 
         let rows: Vec<StoredBookRow> = sqlx::query_as(AssertSqlSafe(listing::page(&order)))
             .bind(library_id)
