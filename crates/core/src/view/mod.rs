@@ -498,7 +498,11 @@ pub enum Event {
     Key(KeyKind),
     Open(Box<Info>),
     OpenHtml(String, Option<String>),
-    LoadPixmap(usize),
+    /// Asks the reader to render the pages around the current one ahead of time.
+    PreparePages,
+    /// Asks the reader to redraw a quick draft in full quality, unless another
+    /// page turn followed the given one.
+    SettlePage(usize),
     Update(UpdateMode),
     RefreshBookPreview(PathBuf),
     Invalid(PathBuf),

@@ -2,10 +2,13 @@ pub mod db;
 pub mod models;
 
 use crate::db::Database;
+use crate::device::inhibitor::{Inhibitor, Kind, SoftSuspendName};
 use crate::helpers::Fp;
 
 use self::db::StatisticsDb;
 use self::models::ReadingEventType;
+use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 pub(crate) fn should_record_page_turn(current_page: usize, target_page: usize) -> bool {
     current_page != target_page
@@ -13,27 +16,61 @@ pub(crate) fn should_record_page_turn(current_page: usize, target_page: usize) -
 
 pub struct Statistics {
     db: StatisticsDb,
+    /// Last queued write. Each write waits for the one before it.
+    queued: Option<JoinHandle<()>>,
 }
 
 impl Statistics {
     pub fn new(database: &Database) -> Self {
         Self {
             db: StatisticsDb::new(database.pool().clone()),
+            queued: None,
         }
     }
 
     /// Records a reading event, logging failures instead of propagating them.
     ///
     /// This records discrete events (BookOpened, BookClosed, PageTurn) to the library database.
-    pub(crate) async fn record_event(&self, fp: Fp, event_type: ReadingEventType) {
-        if let Err(e) = self.db.record_event(fp, event_type).await {
-            tracing::error!(
-                error = %e,
-                fp = %fp,
-                event = %event_type,
-                "failed to log reading event"
-            );
+    /// Queued events are written first.
+    pub(crate) async fn record_event(&mut self, fp: Fp, event_type: ReadingEventType) {
+        if let Some(queued) = self.queued.take() {
+            queued.await.ok();
         }
+        write_event(&self.db, fp, event_type).await;
+    }
+
+    /// Records a reading event in the background, in order, so that the caller
+    /// can get on with drawing. A lease keeps the device awake until then.
+    pub(crate) fn queue_event(
+        &mut self,
+        inhibitor: &Arc<Inhibitor>,
+        fp: Fp,
+        event_type: ReadingEventType,
+    ) {
+        let db = self.db.clone();
+        let inhibitor = Arc::clone(inhibitor);
+        let previous = self.queued.take();
+        self.queued = Some(crate::runtime::spawn(async move {
+            let _lease = inhibitor
+                .acquire(Kind::SoftSuspend, SoftSuspendName::Reader)
+                .await
+                .inspect_err(|e| tracing::warn!(error = %e, "writing event without a lease"));
+            if let Some(previous) = previous {
+                previous.await.ok();
+            }
+            write_event(&db, fp, event_type).await;
+        }));
+    }
+}
+
+async fn write_event(db: &StatisticsDb, fp: Fp, event_type: ReadingEventType) {
+    if let Err(e) = db.record_event(fp, event_type).await {
+        tracing::error!(
+            error = %e,
+            fp = %fp,
+            event = %event_type,
+            "failed to log reading event"
+        );
     }
 }
 
@@ -75,7 +112,7 @@ mod tests {
     #[tokio::test]
     async fn test_record_event_delegates() {
         let context = create_test_context().await;
-        let stats = Statistics::new(&context.database);
+        let mut stats = Statistics::new(&context.database);
         let fp = Fp::from_u64(11);
 
         insert_test_book(context.database.pool(), fp).await;
@@ -89,13 +126,13 @@ mod tests {
     #[tokio::test]
     async fn test_typical_reader_session() {
         let context = create_test_context().await;
-        let stats = Statistics::new(&context.database);
+        let mut stats = Statistics::new(&context.database);
         let fp = Fp::from_u64(12);
 
         insert_test_book(context.database.pool(), fp).await;
         stats.record_event(fp, ReadingEventType::BookOpened).await;
         for _ in 0..10 {
-            stats.record_event(fp, ReadingEventType::PageTurn).await;
+            stats.queue_event(&context.inhibitor, fp, ReadingEventType::PageTurn);
         }
         stats.record_event(fp, ReadingEventType::BookClosed).await;
 

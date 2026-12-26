@@ -788,6 +788,9 @@ pub struct ReaderSettings {
     pub dithered_kinds: FxHashSet<FileExtension>,
     pub paragraph_breaker: ParagraphBreakerSettings,
     pub refresh_rate: RefreshRateSettings,
+    /// Show a black-and-white draft while turning pages in quick succession, and
+    /// redraw the page in full quality after a short pause.
+    pub fast_page_turns: bool,
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
@@ -972,6 +975,7 @@ impl Default for ReaderSettings {
             .collect(),
             paragraph_breaker: ParagraphBreakerSettings::default(),
             refresh_rate: RefreshRateSettings::default(),
+            fast_page_turns: true,
         }
     }
 }

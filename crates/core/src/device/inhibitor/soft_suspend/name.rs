@@ -36,6 +36,8 @@ pub enum SoftSuspendName {
     DictionaryIndex,
     /// Connect RPC listener and in-flight API hub round-trips.
     Api,
+    /// Reader rendering pages ahead or waiting to redraw a quick draft.
+    Reader,
     /// Unit / integration tests.
     Test,
 }
@@ -55,6 +57,7 @@ impl SoftSuspendName {
             Self::LibraryImport => "library-import",
             Self::DictionaryIndex => "dictionary-index",
             Self::Api => "api",
+            Self::Reader => "reader",
             Self::Test => "test",
         }
     }

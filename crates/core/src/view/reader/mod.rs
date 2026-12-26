@@ -1,6 +1,7 @@
 mod bottom_bar;
 mod chapter_label;
 mod margin_cropper;
+mod pages;
 mod results_bar;
 mod results_label;
 mod statistics;
@@ -8,12 +9,14 @@ mod tool_bar;
 
 use self::bottom_bar::BottomBar;
 use self::margin_cropper::{BUTTON_DIAMETER, MarginCropper};
+use self::pages::{Around, PageSpec, PreparedPage, ReadyPages};
 use self::results_bar::ResultsBar;
 use self::tool_bar::ToolBar;
 use super::top_bar::{TopBar, TopBarVariant};
 use crate::color::{BLACK, WHITE};
 use crate::device::AppContext;
 use crate::device::DeviceHardware as _;
+use crate::device::inhibitor::{Kind, SoftSuspendName};
 use crate::device::{DeviceCapabilities as _, DeviceRotation as _};
 use crate::device::{DeviceIdentity as _, DevicePaths as _};
 use crate::document::epub::EpubDocumentStatic;
@@ -41,6 +44,7 @@ use crate::metadata::{
 };
 use crate::metadata::{CroppingMargins, Margin, make_query};
 use crate::metadata::{DEFAULT_CONTRAST_EXPONENT, DEFAULT_CONTRAST_GRAY};
+use crate::runtime::Job;
 use crate::settings::{
     BottomRightGestureAction, EastStripAction, FinishedAction, SouthEastCornerAction,
     SouthStripAction, WestStripAction, guess_frontlight,
@@ -62,7 +66,9 @@ use crate::view::reader::statistics::models::ReadingEventType;
 use crate::view::reader::statistics::should_record_page_turn;
 use crate::view::search_bar::SearchBar;
 use crate::view::toggleable_keyboard::ToggleableKeyboard;
-use crate::view::{AppCmd, Bus, Event, Hub, RenderData, RenderQueue, ToggleEvent, View};
+use crate::view::{
+    AppCmd, Bus, Event, Hub, HubMessage, RenderData, RenderQueue, ToggleEvent, View,
+};
 use crate::view::{BIG_BAR_HEIGHT, SMALL_BAR_HEIGHT, THICKNESS_MEDIUM};
 use crate::view::{EntryId, EntryKind, ID_FEEDER, Id, SliderId, ViewId};
 use chrono::Local;
@@ -78,12 +84,17 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 const HISTORY_SIZE: usize = 32;
 const RECT_DIST_JITTER: f32 = 24.0;
 const ANNOTATION_DRIFT: u8 = 0x44;
 const HIGHLIGHT_DRIFT: u8 = 0x22;
+/// Longest pause between two page turns that counts as flipping through a book.
+const QUICK_TURN_WINDOW: Duration = Duration::from_millis(700);
+/// Pause after a quick page turn before the page is redrawn in full quality.
+const SETTLE_DELAY: Duration = Duration::from_millis(400);
 const MEM_SCHEME: &str = "mem:";
 
 pub struct Reader {
@@ -91,8 +102,13 @@ pub struct Reader {
     rect: Rectangle,
     children: Vec<Box<dyn View>>,
     doc: Arc<Mutex<Box<dyn Document>>>,
-    cache: BTreeMap<usize, Resource>,         // Cached page pixmaps.
-    chunks: Vec<RenderChunk>,                 // Chunks of pages being rendered.
+    cache: BTreeMap<usize, Resource>, // Cached page pixmaps.
+    ready_pages: ReadyPages,          // Neighbouring pages rendered ahead of time.
+    announcement: Option<Job>,        // Tells the main loop to prepare those pages.
+    direction: CycleDir,              // Direction of the last page turn.
+    last_turn: Option<Instant>,
+    settling: Option<Settling>,
+    chunks: Vec<RenderChunk>, // Chunks of pages being rendered.
     text: FxHashMap<usize, Vec<BoundedText>>, // Text of the current chunks.
     annotations: FxHashMap<usize, Vec<Annotation>>, // Annotations for the current chunks.
     noninverted_regions: FxHashMap<usize, Vec<Boundary>>,
@@ -115,6 +131,13 @@ pub struct Reader {
     reflowable: bool,
     ephemeral: bool,
     finished: bool,
+}
+
+/// A quick draft is on screen and waits to be redrawn in full quality.
+struct Settling {
+    _timer: Job,
+    turn: usize,
+    mode: UpdateMode,
 }
 
 struct ViewPort {
@@ -463,7 +486,7 @@ impl Reader {
 
         info!("{}", info.file.path.display());
 
-        let statistics = Statistics::new(&context.database);
+        let mut statistics = Statistics::new(&context.database);
         if let Some(fp) = info.fp {
             statistics
                 .record_event(fp, ReadingEventType::BookOpened)
@@ -478,6 +501,11 @@ impl Reader {
             children: Vec::new(),
             doc: Arc::new(Mutex::new(doc)),
             cache: BTreeMap::new(),
+            ready_pages: ReadyPages::default(),
+            announcement: None,
+            direction: CycleDir::Next,
+            last_turn: None,
+            settling: None,
             chunks: Vec::new(),
             text: FxHashMap::default(),
             annotations: FxHashMap::default(),
@@ -542,7 +570,7 @@ impl Reader {
             }
         }
 
-        let statistics = Statistics::new(&context.database);
+        let mut statistics = Statistics::new(&context.database);
         if let Some(fp) = info.fp {
             statistics
                 .record_event(fp, ReadingEventType::BookOpened)
@@ -557,6 +585,11 @@ impl Reader {
             children: Vec::new(),
             doc: Arc::new(Mutex::new(Box::new(doc))),
             cache: BTreeMap::new(),
+            ready_pages: ReadyPages::default(),
+            announcement: None,
+            direction: CycleDir::Next,
+            last_turn: None,
+            settling: None,
             chunks: Vec::new(),
             text: FxHashMap::default(),
             annotations: FxHashMap::default(),
@@ -611,7 +644,7 @@ impl Reader {
         doc.set_margin_width(mm_to_px(0.0, context.device.dpi()) as i32);
         let pages_count = doc.pages_count();
 
-        let statistics = Statistics::new(&context.database);
+        let mut statistics = Statistics::new(&context.database);
         if let Some(fp) = info.fp {
             statistics
                 .record_event(fp, ReadingEventType::BookOpened)
@@ -626,6 +659,11 @@ impl Reader {
             children: Vec::new(),
             doc: Arc::new(Mutex::new(Box::new(doc))),
             cache: BTreeMap::new(),
+            ready_pages: ReadyPages::default(),
+            announcement: None,
+            direction: CycleDir::Next,
+            last_turn: None,
+            settling: None,
             chunks: Vec::new(),
             text: FxHashMap::default(),
             annotations: FxHashMap::default(),
@@ -652,72 +690,145 @@ impl Reader {
         })
     }
 
-    fn load_pixmap(&mut self, location: usize, context: &AppContext) {
-        if self.cache.contains_key(&location) {
-            return;
-        }
-
-        let mut doc = self.doc.lock().unwrap();
-        let cropping_margin = self
-            .info
-            .reader
-            .as_ref()
-            .and_then(|r| r.cropping_margins.as_ref().map(|c| c.margin(location)))
-            .cloned()
-            .unwrap_or_default();
-        let dims = doc.dims(location).unwrap_or((3.0, 4.0));
-        let screen_margin_width = self.view_port.margin_width;
-        let scale = scaling_factor(
-            &self.rect,
-            &cropping_margin,
-            screen_margin_width,
-            dims,
-            self.view_port.zoom_mode,
-        );
-        if let Some((pixmap, _)) = doc.pixmap(
-            Location::Exact(location),
-            scale,
-            context.device.color_samples(),
-        ) {
-            let frame = rect![
-                (cropping_margin.left * pixmap.width as f32).ceil() as i32,
-                (cropping_margin.top * pixmap.height as f32).ceil() as i32,
-                ((1.0 - cropping_margin.right) * pixmap.width as f32).floor() as i32,
-                ((1.0 - cropping_margin.bottom) * pixmap.height as f32).floor() as i32
-            ];
-            self.cache.insert(
-                location,
-                Resource {
-                    pixmap,
-                    frame,
-                    scale,
-                },
-            );
-        } else {
-            let width = (dims.0 as f32 * scale).max(1.0) as u32;
-            let height = (dims.1 as f32 * scale).max(1.0) as u32;
-            let pixmap = Pixmap::empty(width, height, context.device.color_samples());
-            let frame = pixmap.rect();
-            self.cache.insert(
-                location,
-                Resource {
-                    pixmap,
-                    frame,
-                    scale,
-                },
-            );
+    fn page_spec(&self, context: &AppContext) -> PageSpec {
+        PageSpec {
+            rect: self.rect,
+            margin_width: self.view_port.margin_width,
+            zoom_mode: self.view_port.zoom_mode,
+            cropping_margins: self
+                .info
+                .reader
+                .as_ref()
+                .and_then(|r| r.cropping_margins.clone()),
+            color_samples: context.device.color_samples(),
         }
     }
 
-    fn load_text(&mut self, location: usize) {
-        if self.text.contains_key(&location) {
+    /// Makes the pixmap and the words of the page at `location` available,
+    /// rendering it now if it wasn't prepared.
+    ///
+    /// The second look at the ready pages catches the page that the background
+    /// job finished while this call waited for the document.
+    fn load_page(&mut self, location: usize, context: &AppContext) {
+        if self.cache.contains_key(&location) && self.text.contains_key(&location) {
             return;
         }
 
-        let mut doc = self.doc.lock().unwrap();
-        let loc = Location::Exact(location);
-        let words = doc.words(loc).map(|(words, _)| words).unwrap_or_default();
-        self.text.insert(location, words);
+        let page = self.ready_pages.take(location).unwrap_or_else(|| {
+            let mut doc = self.doc.lock().unwrap();
+            self.ready_pages
+                .take(location)
+                .unwrap_or_else(|| self.page_spec(context).prepare(doc.as_mut(), location))
+        });
+        self.store_page(location, page);
+    }
+
+    fn store_page(&mut self, location: usize, page: PreparedPage) {
+        self.cache.insert(location, page.resource);
+        self.text.insert(location, page.words);
+    }
+
+    /// Forgets every rendered page, because something they depend on changed.
+    fn invalidate_pages(&mut self) {
+        self.cache.clear();
+        self.ready_pages.invalidate();
+    }
+
+    /// Records a page turn without holding up the redraw.
+    fn record_page_turn(&mut self, context: &AppContext) {
+        if let Some(fp) = self.info.fp {
+            self.statistics
+                .queue_event(&context.inhibitor, fp, ReadingEventType::PageTurn);
+        }
+    }
+
+    /// Has the main loop start [`Self::prepare_neighbors`] once this redraw is
+    /// done, so that rendering ahead doesn't compete with it for the document.
+    fn announce_neighbors(&mut self, hub: &Hub, context: &AppContext) {
+        let hub = hub.clone();
+        let inhibitor = Arc::clone(&context.inhibitor);
+        self.announcement = Some(Job::spawn(move |_| async move {
+            let message = HubMessage::try_with_soft_suspend(
+                &inhibitor,
+                SoftSuspendName::Reader,
+                Event::PreparePages,
+            )
+            .await;
+            hub.send(message).ok();
+        }));
+    }
+
+    /// Renders the neighbours of the pages on screen in the background.
+    ///
+    /// The lease keeps the device awake until they are finished: a device that
+    /// sleeps between turns would otherwise render on the next turn.
+    async fn prepare_neighbors(&mut self, context: &AppContext) {
+        let (Some(first), Some(last)) = (self.chunks.first(), self.chunks.last()) else {
+            return;
+        };
+        if let ZoomMode::Custom(_) = self.view_port.zoom_mode {
+            return;
+        }
+        let around = Around {
+            first: first.location,
+            last: last.location,
+            direction: self.direction,
+            cached: self.cache.keys().copied().collect(),
+        };
+        let request =
+            self.ready_pages
+                .request(Arc::clone(&self.doc), self.page_spec(context), around);
+        let lease = context
+            .inhibitor
+            .acquire(Kind::SoftSuspend, SoftSuspendName::Reader)
+            .await
+            .inspect_err(|e| warn!(error = %e, "preparing pages without a soft-suspend lease"))
+            .ok();
+        crate::runtime::spawn_blocking(move || {
+            request.run();
+            drop(lease);
+        });
+    }
+
+    /// Picks the update mode for a turn to a neighbouring page.
+    ///
+    /// Turns in quick succession show a draft with the fastest waveform. `None`
+    /// stands for the regular quality.
+    fn turn_mode(&mut self, context: &AppContext) -> Option<UpdateMode> {
+        let now = Instant::now();
+        let elapsed = self.last_turn.replace(now).map(|last| now - last);
+        let quick = elapsed.is_some_and(|elapsed| elapsed < QUICK_TURN_WINDOW);
+        (quick && context.settings.reader.fast_page_turns).then_some(UpdateMode::Fast)
+    }
+
+    /// Schedules the full-quality redraw that follows a draft.
+    fn settle_later(&mut self, mode: UpdateMode, hub: &Hub, context: &AppContext) {
+        let turn = self.page_turns;
+        let mode = match &self.settling {
+            Some(settling) if settling.mode == UpdateMode::Full => UpdateMode::Full,
+            _ => mode,
+        };
+        let hub = hub.clone();
+        let inhibitor = Arc::clone(&context.inhibitor);
+        let timer = Job::spawn(move |cancel| async move {
+            let message = HubMessage::try_with_soft_suspend(
+                &inhibitor,
+                SoftSuspendName::Reader,
+                Event::SettlePage(turn),
+            )
+            .await;
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = tokio::time::sleep(SETTLE_DELAY) => {
+                    hub.send(message).ok();
+                }
+            }
+        });
+        self.settling = Some(Settling {
+            _timer: timer,
+            turn,
+            mode,
+        });
     }
 
     async fn go_to_page(
@@ -728,6 +839,7 @@ impl Reader {
         rq: &mut RenderQueue,
         context: &AppContext,
     ) {
+        self.ready_pages.supersede();
         let loc = {
             let mut doc = self.doc.lock().unwrap();
             doc.resolve_location(Location::Exact(location))
@@ -745,12 +857,8 @@ impl Reader {
                 s.current_page = s.highlights.range(..=location).count().saturating_sub(1);
             }
 
-            if should_record_page_turn(self.current_page, location)
-                && let Some(fp) = self.info.fp
-            {
-                self.statistics
-                    .record_event(fp, ReadingEventType::PageTurn)
-                    .await;
+            if should_record_page_turn(self.current_page, location) {
+                self.record_page_turn(context);
             }
 
             self.current_page = location;
@@ -897,6 +1005,10 @@ impl Reader {
             return;
         }
 
+        for (location, page) in self.ready_pages.take_all() {
+            self.store_page(location, page);
+        }
+
         let mut next_top_offset = self.view_port.page_offset.y + delta_y;
         let mut location = self.current_page;
 
@@ -971,11 +1083,7 @@ impl Reader {
         self.update(None, hub, rq, context);
 
         if location_changed {
-            if let Some(fp) = self.info.fp {
-                self.statistics
-                    .record_event(fp, ReadingEventType::PageTurn)
-                    .await;
-            }
+            self.record_page_turn(context);
 
             if let Some(ref mut s) = self.search {
                 s.current_page = s.highlights.range(..=location).count().saturating_sub(1);
@@ -1021,6 +1129,8 @@ impl Reader {
             return;
         }
 
+        self.ready_pages.supersede();
+        self.direction = dir;
         let current_page = self.current_page;
         let page_offset = self.view_port.page_offset;
 
@@ -1037,8 +1147,7 @@ impl Reader {
                             let mut height = 0;
 
                             loop {
-                                self.load_pixmap(location, context);
-                                self.load_text(location);
+                                self.load_page(location, context);
                                 let Resource { mut frame, .. } = self.cache[&location];
                                 if location == first_chunk.location {
                                     frame.max.y = first_chunk.frame.min.y;
@@ -1092,7 +1201,7 @@ impl Reader {
                                     .unwrap()
                                     .resolve_location(Location::Previous(current_page));
                                 if let Some(location) = previous_location {
-                                    self.load_pixmap(location, context);
+                                    self.load_page(location, context);
                                     let frame = self.cache[&location].frame;
                                     self.view_port.page_offset.y =
                                         (frame.height() as i32 - available_height).max(0);
@@ -1113,8 +1222,7 @@ impl Reader {
                             let &RenderChunk {
                                 location, frame, ..
                             } = self.chunks.last().unwrap();
-                            self.load_pixmap(location, context);
-                            self.load_text(location);
+                            self.load_page(location, context);
                             let pixmap_frame = self.cache[&location].frame;
                             let next_top_offset = frame.max.y - pixmap_frame.min.y;
                             if next_top_offset == pixmap_frame.height() as i32 {
@@ -1153,12 +1261,8 @@ impl Reader {
             Some(location)
                 if location != current_page || self.view_port.page_offset != page_offset =>
             {
-                if location != current_page
-                    && let Some(fp) = self.info.fp
-                {
-                    self.statistics
-                        .record_event(fp, ReadingEventType::PageTurn)
-                        .await;
+                if location != current_page {
+                    self.record_page_turn(context);
                 }
 
                 if let Some(ref mut s) = self.search {
@@ -1168,7 +1272,8 @@ impl Reader {
                 self.current_page = location;
                 self.selection = None;
                 self.state = State::Idle;
-                self.update(None, hub, rq, context);
+                let mode = self.turn_mode(context);
+                self.update(mode, hub, rq, context);
                 self.update_bottom_bar(rq);
 
                 if self.search.is_some() {
@@ -1442,6 +1547,27 @@ impl Reader {
         }
     }
 
+    /// Full-quality mode for the current page turn, which is a flashing one as
+    /// often as the refresh rate asks for.
+    fn quality_mode(&self, context: &AppContext) -> UpdateMode {
+        let pair = self
+            .info
+            .file
+            .kind
+            .and_then(|kind| context.settings.reader.refresh_rate.by_kind.get(&kind))
+            .unwrap_or(&context.settings.reader.refresh_rate.global);
+        let refresh_rate = if context.device.framebuffer().inverted() {
+            pair.inverted
+        } else {
+            pair.regular
+        };
+        if refresh_rate == 0 || !self.page_turns.is_multiple_of(refresh_rate as usize) {
+            UpdateMode::Partial
+        } else {
+            UpdateMode::Full
+        }
+    }
+
     fn update(
         &mut self,
         update_mode: Option<UpdateMode>,
@@ -1450,24 +1576,13 @@ impl Reader {
         context: &AppContext,
     ) {
         self.page_turns += 1;
-        let update_mode = update_mode.unwrap_or_else(|| {
-            let pair = self
-                .info
-                .file
-                .kind
-                .and_then(|kind| context.settings.reader.refresh_rate.by_kind.get(&kind))
-                .unwrap_or(&context.settings.reader.refresh_rate.global);
-            let refresh_rate = if context.device.framebuffer().inverted() {
-                pair.inverted
-            } else {
-                pair.regular
-            };
-            if refresh_rate == 0 || self.page_turns % (refresh_rate as usize) != 0 {
-                UpdateMode::Partial
-            } else {
-                UpdateMode::Full
-            }
-        });
+        let quality_mode = self.quality_mode(context);
+        let update_mode = update_mode.unwrap_or(quality_mode);
+        if update_mode == UpdateMode::Fast {
+            self.settle_later(quality_mode, hub, context);
+        } else {
+            self.settling = None;
+        }
 
         self.chunks.clear();
         let mut location = self.current_page;
@@ -1475,8 +1590,7 @@ impl Reader {
 
         match self.view_port.zoom_mode {
             ZoomMode::FitToPage => {
-                self.load_pixmap(location, context);
-                self.load_text(location);
+                self.load_page(location, context);
                 let Resource { frame, scale, .. } = self.cache[&location];
                 let dx = smw + ((self.rect.width() - frame.width()) as i32 - 2 * smw) / 2;
                 let dy = smw + ((self.rect.height() - frame.height()) as i32 - 2 * smw) / 2;
@@ -1492,8 +1606,7 @@ impl Reader {
                     let available_height = self.rect.height() as i32 - 2 * smw;
                     let mut height = 0;
                     while height < available_height {
-                        self.load_pixmap(location, context);
-                        self.load_text(location);
+                        self.load_page(location, context);
                         let Resource {
                             mut frame, scale, ..
                         } = self.cache[&location];
@@ -1547,8 +1660,7 @@ impl Reader {
                     }
                 }
                 ScrollMode::Page => {
-                    self.load_pixmap(location, context);
-                    self.load_text(location);
+                    self.load_page(location, context);
                     let available_height = self.rect.height() as i32 - 2 * smw;
                     let Resource {
                         mut frame, scale, ..
@@ -1565,8 +1677,7 @@ impl Reader {
                 }
             },
             ZoomMode::Custom(_) => {
-                self.load_pixmap(location, context);
-                self.load_text(location);
+                self.load_page(location, context);
                 let Resource { frame, scale, .. } = self.cache[&location];
                 let vpw = self.rect.width() as i32 - 2 * smw;
                 let vph = self.rect.height() as i32 - 2 * smw;
@@ -1596,6 +1707,7 @@ impl Reader {
                 self.cache.keys().next_back().cloned().unwrap()
             };
             self.cache.remove(&extremum);
+            self.text.remove(&extremum);
         }
 
         self.update_annotations();
@@ -1604,25 +1716,7 @@ impl Reader {
         if self.view_port.zoom_mode == ZoomMode::FitToPage
             || self.view_port.zoom_mode == ZoomMode::FitToWidth
         {
-            let doc2 = self.doc.clone();
-            let hub2 = hub.clone();
-            crate::runtime::spawn_blocking(move || {
-                let mut doc = doc2.lock().unwrap();
-                if let Some(next_location) = doc.resolve_location(Location::Next(last_location)) {
-                    hub2.send((Event::LoadPixmap(next_location)).into()).ok();
-                }
-            });
-            let doc3 = self.doc.clone();
-            let hub3 = hub.clone();
-            crate::runtime::spawn_blocking(move || {
-                let mut doc = doc3.lock().unwrap();
-                if let Some(previous_location) =
-                    doc.resolve_location(Location::Previous(first_location))
-                {
-                    hub3.send((Event::LoadPixmap(previous_location)).into())
-                        .ok();
-                }
-            });
+            self.announce_neighbors(hub, context);
         }
     }
 
@@ -3303,7 +3397,7 @@ impl Reader {
             }
         }
 
-        self.cache.clear();
+        self.invalidate_pages();
         self.text.clear();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
@@ -3340,7 +3434,7 @@ impl Reader {
             }
         }
 
-        self.cache.clear();
+        self.invalidate_pages();
         self.text.clear();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
@@ -3377,7 +3471,7 @@ impl Reader {
             }
         }
 
-        self.cache.clear();
+        self.invalidate_pages();
         self.text.clear();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
@@ -3414,7 +3508,7 @@ impl Reader {
             }
         }
 
-        self.cache.clear();
+        self.invalidate_pages();
         self.text.clear();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
@@ -3472,7 +3566,7 @@ impl Reader {
         }
 
         self.text.clear();
-        self.cache.clear();
+        self.invalidate_pages();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
         self.update_bottom_bar(rq);
@@ -3546,7 +3640,7 @@ impl Reader {
         if reset_page_offset {
             self.view_port.page_offset = pt!(0, 0);
         }
-        self.cache.clear();
+        self.invalidate_pages();
         self.update(None, hub, rq, context);
     }
 
@@ -3610,7 +3704,7 @@ impl Reader {
                 *c.margin_mut(index) = margin.clone();
             }
         }
-        self.cache.clear();
+        self.invalidate_pages();
         self.update(None, hub, rq, context);
     }
 
@@ -3807,6 +3901,7 @@ impl Reader {
     }
 
     async fn quit(&mut self, context: &mut AppContext) {
+        self.ready_pages.supersede();
         if let Some(ref mut s) = self.search {
             s.running.store(false, AtomicOrdering::Relaxed);
         }
@@ -3907,6 +4002,7 @@ impl View for Reader {
         if let Some(search) = &self.search {
             search.running.store(false, AtomicOrdering::Relaxed);
         }
+        self.ready_pages.supersede();
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, hub, _bus, rq, context), fields(event = ?evt
@@ -4704,8 +4800,14 @@ impl View for Reader {
                 self.update(Some(mode), hub, rq, context);
                 true
             }
-            Event::LoadPixmap(location) => {
-                self.load_pixmap(location, context);
+            Event::PreparePages => {
+                self.prepare_neighbors(context).await;
+                true
+            }
+            Event::SettlePage(turn) => {
+                if let Some(settling) = self.settling.take_if(|settling| settling.turn == turn) {
+                    rq.add(RenderData::new(self.id, self.rect, settling.mode));
+                }
                 true
             }
             Event::Submit(ViewId::GoToPageInput, ref text) => {
@@ -5261,7 +5363,7 @@ impl View for Reader {
                 if let Some(r) = self.info.reader.as_mut() {
                     r.cropping_margins = None;
                 }
-                self.cache.clear();
+                self.invalidate_pages();
                 self.update(None, hub, rq, context);
                 true
             }
@@ -5752,7 +5854,7 @@ impl View for Reader {
             self.text.clear();
         }
 
-        self.cache.clear();
+        self.invalidate_pages();
         self.update(Some(UpdateMode::Full), hub, rq, context);
     }
 
@@ -5782,5 +5884,135 @@ impl View for Reader {
 
     fn id(&self) -> Id {
         self.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::open_documentation;
+    use crate::context::test_helpers::create_test_context;
+    use crate::view::{HubReceiver, hub_channel};
+
+    /// Opens the bundled documentation on a device that has the project's fonts.
+    ///
+    /// The returned directory holds the device's files and must outlive the
+    /// reader.
+    async fn documentation(
+        context: &mut AppContext,
+    ) -> (Reader, Hub, HubReceiver, tempfile::TempDir) {
+        let root = tempfile::tempdir().expect("install root");
+        context.device.set_install_root(root.path());
+        let install_dir = context.device.install_dir();
+        std::fs::create_dir_all(&install_dir).expect("install dir");
+        let fonts = PathBuf::from(std::env::var("TEST_ROOT_DIR").expect("TEST_ROOT_DIR is set"))
+            .join("fonts");
+        std::os::unix::fs::symlink(fonts, install_dir.join("fonts")).expect("fonts link");
+
+        let (hub, rx) = hub_channel();
+        let rect = context.device.framebuffer().rect();
+        let mut reader = open_documentation(rect, &hub, context)
+            .await
+            .expect("documentation opens");
+        reader.update(None, &hub, &mut RenderQueue::new(), context);
+        (reader, hub, rx, root)
+    }
+
+    fn modes(rq: &mut RenderQueue) -> Vec<UpdateMode> {
+        rq.drain().map(|((mode, _), _)| mode).collect()
+    }
+
+    async fn next_event(rx: &mut HubReceiver, wanted: impl Fn(&Event) -> bool) -> Event {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (event, _lease) = rx.recv().await.expect("hub is open").into_parts();
+                if wanted(&event) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("event arrives")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quick_turns_show_a_draft_that_settles() {
+        let mut context = create_test_context().await;
+        let (mut reader, hub, mut rx, _root) = documentation(&mut context).await;
+        let mut rq = RenderQueue::new();
+
+        reader
+            .go_to_neighbor(CycleDir::Next, &hub, &mut rq, &mut context)
+            .await;
+        assert_eq!(modes(&mut rq), [UpdateMode::Partial], "a lone turn");
+
+        for _ in 0..2 {
+            reader
+                .go_to_neighbor(CycleDir::Next, &hub, &mut rq, &mut context)
+                .await;
+            assert_eq!(modes(&mut rq), [UpdateMode::Fast], "a quick turn");
+        }
+
+        let settle = next_event(&mut rx, |event| matches!(event, Event::SettlePage(_))).await;
+        let mut bus = Bus::new();
+        for expected in [vec![UpdateMode::Partial], vec![]] {
+            reader
+                .handle_event(&settle, &hub, &mut bus, &mut rq, &mut context)
+                .await;
+            assert_eq!(modes(&mut rq), expected, "settles once");
+        }
+        assert!(rx.try_recv().is_err() || reader.settling.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turning_to_a_prepared_page_does_not_touch_the_document() {
+        let mut context = create_test_context().await;
+        let (mut reader, hub, mut rx, _root) = documentation(&mut context).await;
+        let prepare = next_event(&mut rx, |event| matches!(event, Event::PreparePages)).await;
+        reader
+            .handle_event(
+                &prepare,
+                &hub,
+                &mut Bus::new(),
+                &mut RenderQueue::new(),
+                &mut context,
+            )
+            .await;
+
+        let next = {
+            let mut doc = reader.doc.lock().unwrap();
+            doc.resolve_location(Location::Next(reader.current_page))
+                .expect("documentation has a second page")
+        };
+        let page = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(page) = reader.ready_pages.take(next) {
+                    return page;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("next page gets prepared");
+        reader.store_page(next, page);
+
+        let doc = Arc::clone(&reader.doc);
+        let _busy = doc.lock().unwrap();
+        reader.load_page(next, &context);
+        assert!(reader.cache.contains_key(&next));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_page_turns_can_be_disabled() {
+        let mut context = create_test_context().await;
+        context.settings.reader.fast_page_turns = false;
+        let (mut reader, hub, _rx, _root) = documentation(&mut context).await;
+        let mut rq = RenderQueue::new();
+        for _ in 0..3 {
+            reader
+                .go_to_neighbor(CycleDir::Next, &hub, &mut rq, &mut context)
+                .await;
+            assert_eq!(modes(&mut rq), [UpdateMode::Partial]);
+        }
     }
 }
