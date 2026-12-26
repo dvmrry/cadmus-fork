@@ -221,6 +221,11 @@ pub enum CornerSpec {
 
 pub trait ColorSource {
     fn color(&self, x: i32, y: i32) -> Color;
+
+    /// The color of every pixel, when it does not depend on the position.
+    fn uniform(&self) -> Option<Color> {
+        None
+    }
 }
 
 impl<F> ColorSource for F
@@ -237,6 +242,10 @@ impl ColorSource for Color {
     #[inline]
     fn color(&self, _: i32, _: i32) -> Color {
         *self
+    }
+
+    fn uniform(&self) -> Option<Color> {
+        Some(*self)
     }
 }
 
@@ -563,6 +572,12 @@ impl fmt::Display for Rectangle {
 }
 
 impl Rectangle {
+    /// The coordinates of every pixel, row by row.
+    pub(crate) fn pixels(&self) -> impl Iterator<Item = (i32, i32)> + use<> {
+        let Rectangle { min, max } = *self;
+        (min.y..max.y).flat_map(move |y| (min.x..max.x).map(move |x| (x, y)))
+    }
+
     pub fn new(min: Point, max: Point) -> Rectangle {
         Rectangle { min, max }
     }

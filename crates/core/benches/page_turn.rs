@@ -21,8 +21,8 @@ use std::time::Duration;
 use cadmus_core::assets::DocumentationAssets;
 use cadmus_core::document::epub::EpubDocumentStatic;
 use cadmus_core::document::{Document, Location};
-use cadmus_core::framebuffer::{Framebuffer, KoboFramebuffer1, PageImage, Pixmap, WHITE};
-use cadmus_core::geom::{Point, Rectangle};
+use cadmus_core::framebuffer::{BLACK, Framebuffer, KoboFramebuffer1, PageImage, Pixmap, WHITE};
+use cadmus_core::geom::{BorderSpec, CornerSpec, Point, Rectangle};
 use criterion::{Criterion, criterion_group, criterion_main};
 
 const WIDTH: u32 = 1264;
@@ -81,6 +81,52 @@ fn compose(c: &mut Criterion) {
             b.iter(|| fb.draw_page(&rect, WHITE, black_box(&image)))
         });
     }
+    group.finish();
+}
+
+/// The background of a large menu and of a keyboard's worth of keys.
+fn widgets(c: &mut Criterion) {
+    let mut group = c.benchmark_group("widgets");
+    let mut fb = screen();
+    let border = BorderSpec {
+        thickness: 3,
+        color: BLACK,
+    };
+    let menu = Rectangle::new(Point::new(300, 100), Point::new(1140, 1100));
+    group.bench_function("menu", |b| {
+        b.iter(|| {
+            fb.draw_rounded_rectangle_with_border(
+                black_box(&menu),
+                &CornerSpec::Uniform(16),
+                &border,
+                &WHITE,
+            )
+        })
+    });
+    group.bench_function("menu_patterned", |b| {
+        b.iter(|| {
+            fb.draw_rounded_rectangle_with_border(
+                black_box(&menu),
+                &CornerSpec::Uniform(16),
+                &border,
+                &|_, _| WHITE,
+            )
+        })
+    });
+    group.bench_function("keys", |b| {
+        b.iter(|| {
+            for index in 0..44 {
+                let corner = Point::new(index % 11 * 114, 1200 + index / 11 * 110);
+                let key = Rectangle::new(corner, corner + Point::new(100, 100));
+                fb.draw_rounded_rectangle_with_border(
+                    black_box(&key),
+                    &CornerSpec::Uniform(12),
+                    &border,
+                    &WHITE,
+                );
+            }
+        })
+    });
     group.finish();
 }
 
@@ -143,6 +189,6 @@ fn config() -> Criterion {
 criterion_group! {
     name = benches;
     config = config();
-    targets = compose, overlay, document
+    targets = compose, widgets, overlay, document
 }
 criterion_main!(benches);
