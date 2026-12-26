@@ -495,6 +495,21 @@ time.
 dithered-kinds = ["cbz", "png", "jpg", "jpeg", "webp"]
 ```
 
+### `reader.fast-page-turns`
+
+✏️
+
+Show pages turned in quick succession in plain black and white, which e-ink
+draws faster. The last page is redrawn in full quality about a second after you
+stop. A single page turn always uses full quality. Has an effect only on Kobo
+devices with a MediaTek processor, such as the Libra Colour, and not while
+colors are inverted. Defaults to `true`.
+
+```toml
+[reader]
+fast-page-turns = true
+```
+
 ### `reader.paragraph-breaker`
 
 Controls how Cadmus breaks paragraphs in reflowable text.

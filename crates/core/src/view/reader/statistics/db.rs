@@ -22,18 +22,21 @@ impl StatisticsDb {
 
     /// Record a reading event
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, fp, event_type)))]
-    pub async fn record_event(&self, fp: Fp, event_type: ReadingEventType) -> Result<(), Error> {
+    pub async fn record_event(
+        &self,
+        fp: Fp,
+        event_type: ReadingEventType,
+        recorded_at: UnixTimestamp,
+    ) -> Result<(), Error> {
         tracing::debug!(fp = %fp, event_type = %event_type, "recording reading event");
 
-        let now = UnixTimestamp::now();
-
-        tracing::debug!(fp = %fp, event_type = %event_type, ts = %now, "inserting event");
+        tracing::debug!(fp = %fp, event_type = %event_type, ts = %recorded_at, "inserting event");
         let result = sqlx::query!(
             r#"
             INSERT INTO reading_events (book_id, timestamp, event_type)
             SELECT book_id, ?, ? FROM book_keys WHERE fingerprint = ?
             "#,
-            now,
+            recorded_at,
             event_type,
             fp,
         )
@@ -132,7 +135,7 @@ mod tests {
 
         insert_test_book(context.database.pool(), fp).await;
         let before = UnixTimestamp::now();
-        db.record_event(fp, ReadingEventType::BookOpened)
+        db.record_event(fp, ReadingEventType::BookOpened, UnixTimestamp::now())
             .await
             .expect("Failed to record event");
 
@@ -151,13 +154,13 @@ mod tests {
         let fp = Fp::from_u64(2);
 
         insert_test_book(context.database.pool(), fp).await;
-        db.record_event(fp, ReadingEventType::BookOpened)
+        db.record_event(fp, ReadingEventType::BookOpened, UnixTimestamp::now())
             .await
             .unwrap();
-        db.record_event(fp, ReadingEventType::PageTurn)
+        db.record_event(fp, ReadingEventType::PageTurn, UnixTimestamp::now())
             .await
             .unwrap();
-        db.record_event(fp, ReadingEventType::BookClosed)
+        db.record_event(fp, ReadingEventType::BookClosed, UnixTimestamp::now())
             .await
             .unwrap();
 
@@ -174,10 +177,10 @@ mod tests {
 
         insert_test_book(context.database.pool(), fp1).await;
         insert_test_book(context.database.pool(), fp2).await;
-        db.record_event(fp1, ReadingEventType::BookOpened)
+        db.record_event(fp1, ReadingEventType::BookOpened, UnixTimestamp::now())
             .await
             .unwrap();
-        db.record_event(fp2, ReadingEventType::BookOpened)
+        db.record_event(fp2, ReadingEventType::BookOpened, UnixTimestamp::now())
             .await
             .unwrap();
 
@@ -197,13 +200,13 @@ mod tests {
         let fp = Fp::from_u64(3);
 
         insert_test_book(context.database.pool(), fp).await;
-        db.record_event(fp, ReadingEventType::BookOpened)
+        db.record_event(fp, ReadingEventType::BookOpened, UnixTimestamp::now())
             .await
             .unwrap();
-        db.record_event(fp, ReadingEventType::PageTurn)
+        db.record_event(fp, ReadingEventType::PageTurn, UnixTimestamp::now())
             .await
             .unwrap();
-        db.record_event(fp, ReadingEventType::BookClosed)
+        db.record_event(fp, ReadingEventType::BookClosed, UnixTimestamp::now())
             .await
             .unwrap();
 
@@ -231,7 +234,7 @@ mod tests {
 
         insert_test_book(context.database.pool(), fp).await;
         for _ in 0..5 {
-            db.record_event(fp, ReadingEventType::PageTurn)
+            db.record_event(fp, ReadingEventType::PageTurn, UnixTimestamp::now())
                 .await
                 .unwrap();
         }
@@ -247,13 +250,13 @@ mod tests {
         let fp = Fp::from_u64(8);
 
         insert_test_book(context.database.pool(), fp).await;
-        db.record_event(fp, ReadingEventType::BookOpened)
+        db.record_event(fp, ReadingEventType::BookOpened, UnixTimestamp::now())
             .await
             .unwrap();
-        db.record_event(fp, ReadingEventType::PageTurn)
+        db.record_event(fp, ReadingEventType::PageTurn, UnixTimestamp::now())
             .await
             .unwrap();
-        db.record_event(fp, ReadingEventType::BookClosed)
+        db.record_event(fp, ReadingEventType::BookClosed, UnixTimestamp::now())
             .await
             .unwrap();
 
@@ -331,7 +334,7 @@ mod tests {
         let book_id = book_key_id(pool, fp).await;
         assert!(book_id.into_i64() > 0);
 
-        db.record_event(fp, ReadingEventType::BookOpened)
+        db.record_event(fp, ReadingEventType::BookOpened, UnixTimestamp::now())
             .await
             .expect("record_event should succeed once trigger populated book_keys");
     }
@@ -343,7 +346,7 @@ mod tests {
         let fp = Fp::from_u64(51);
 
         let err = db
-            .record_event(fp, ReadingEventType::BookOpened)
+            .record_event(fp, ReadingEventType::BookOpened, UnixTimestamp::now())
             .await
             .expect_err("expected error");
         assert!(err.to_string().contains("no book_keys row"));
@@ -357,7 +360,7 @@ mod tests {
         let fp = Fp::from_u64(52);
 
         insert_test_book(pool, fp).await;
-        db.record_event(fp, ReadingEventType::BookOpened)
+        db.record_event(fp, ReadingEventType::BookOpened, UnixTimestamp::now())
             .await
             .unwrap();
 

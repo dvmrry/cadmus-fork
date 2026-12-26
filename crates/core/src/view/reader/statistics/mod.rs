@@ -2,10 +2,12 @@ pub mod db;
 pub mod models;
 
 use crate::db::Database;
+use crate::db::types::UnixTimestamp;
 use crate::helpers::Fp;
 
 use self::db::StatisticsDb;
 use self::models::ReadingEventType;
+use tokio::task::JoinHandle;
 
 pub(crate) fn should_record_page_turn(current_page: usize, target_page: usize) -> bool {
     current_page != target_page
@@ -13,27 +15,56 @@ pub(crate) fn should_record_page_turn(current_page: usize, target_page: usize) -
 
 pub struct Statistics {
     db: StatisticsDb,
+    pending: Option<JoinHandle<()>>,
 }
 
 impl Statistics {
     pub fn new(database: &Database) -> Self {
         Self {
             db: StatisticsDb::new(database.pool().clone()),
+            pending: None,
         }
     }
 
     /// Records a reading event, logging failures instead of propagating them.
     ///
     /// This records discrete events (BookOpened, BookClosed, PageTurn) to the library database.
-    pub(crate) async fn record_event(&self, fp: Fp, event_type: ReadingEventType) {
-        if let Err(e) = self.db.record_event(fp, event_type).await {
-            tracing::error!(
-                error = %e,
-                fp = %fp,
-                event = %event_type,
-                "failed to log reading event"
-            );
+    ///
+    /// Waits for earlier page turns to be written first, so that events are
+    /// stored in the order they happened.
+    pub(crate) async fn record_event(&mut self, fp: Fp, event_type: ReadingEventType) {
+        if let Some(pending) = self.pending.take() {
+            pending.await.ok();
         }
+        record(&self.db, fp, event_type, UnixTimestamp::now()).await;
+    }
+
+    /// Records a page turn without making the page wait for the database.
+    ///
+    /// Writing to flash can take longer than drawing the page. The task is
+    /// detached if the reader goes away; closing a book waits for it through
+    /// [`record_event`](Self::record_event).
+    pub(crate) fn record_page_turn(&mut self, fp: Fp) {
+        let db = self.db.clone();
+        let previous = self.pending.take();
+        let turned_at = UnixTimestamp::now();
+        self.pending = Some(crate::runtime::spawn(async move {
+            if let Some(previous) = previous {
+                previous.await.ok();
+            }
+            record(&db, fp, ReadingEventType::PageTurn, turned_at).await;
+        }));
+    }
+}
+
+async fn record(db: &StatisticsDb, fp: Fp, event_type: ReadingEventType, at: UnixTimestamp) {
+    if let Err(e) = db.record_event(fp, event_type, at).await {
+        tracing::error!(
+            error = %e,
+            fp = %fp,
+            event = %event_type,
+            "failed to log reading event"
+        );
     }
 }
 
@@ -41,7 +72,6 @@ impl Statistics {
 mod tests {
     use super::*;
     use crate::context::test_helpers::create_test_context;
-    use crate::db::types::UnixTimestamp;
     use crate::helpers::Fp;
 
     /// Helper to insert a minimal test book into the database.
@@ -75,7 +105,7 @@ mod tests {
     #[tokio::test]
     async fn test_record_event_delegates() {
         let context = create_test_context().await;
-        let stats = Statistics::new(&context.database);
+        let mut stats = Statistics::new(&context.database);
         let fp = Fp::from_u64(11);
 
         insert_test_book(context.database.pool(), fp).await;
@@ -89,13 +119,13 @@ mod tests {
     #[tokio::test]
     async fn test_typical_reader_session() {
         let context = create_test_context().await;
-        let stats = Statistics::new(&context.database);
+        let mut stats = Statistics::new(&context.database);
         let fp = Fp::from_u64(12);
 
         insert_test_book(context.database.pool(), fp).await;
         stats.record_event(fp, ReadingEventType::BookOpened).await;
         for _ in 0..10 {
-            stats.record_event(fp, ReadingEventType::PageTurn).await;
+            stats.record_page_turn(fp);
         }
         stats.record_event(fp, ReadingEventType::BookClosed).await;
 

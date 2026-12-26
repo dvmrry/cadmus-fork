@@ -54,8 +54,8 @@ you reach it.
 Images referenced by an HTML file are loaded from the book when that file is
 laid out or drawn.
 
-On top of those file layouts, Cadmus still keeps **up to three screen pages**
-in memory (current, and usually previous and next). See
+On top of those file layouts, Cadmus still keeps **up to five screen pages**
+in memory (the current one and its nearest neighbors). See
 [Reader](index.md#what-stays-in-memory-while-you-read).
 
 ## Related settings

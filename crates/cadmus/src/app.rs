@@ -58,7 +58,9 @@ use cadmus_core::view::{
     AppCmd, Bus, EntryId, EntryKind, Event, Hub, NotificationEvent, RenderData, RenderQueue,
     UpdateData, View, ViewId,
 };
-use cadmus_core::view::{handle_event, process_render_queue, wait_for_all};
+use cadmus_core::view::{
+    handle_event, process_render_queue, settle, settle_deadline, wait_for_all,
+};
 use std::collections::VecDeque;
 use std::env;
 use std::path::PathBuf;
@@ -722,9 +724,27 @@ pub async fn run() -> Result<(), Error> {
 
     let mut input_tick = tokio::time::interval(INPUT_PUMP_INTERVAL);
     input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut settle_lease = None;
     loop {
+        let settle_at = settle_deadline(&context);
+        if settle_at.is_none() {
+            settle_lease = None;
+        } else if settle_lease.is_none() {
+            let lease = context
+                .inhibitor
+                .acquire(Kind::SoftSuspend, SoftSuspendName::Settle)
+                .await
+                .map_err(|error| tracing::error!(error = %error, "failed to stay awake to settle"));
+            settle_lease = Some(lease.ok());
+        }
         let message = tokio::select! {
             message = rx.recv() => message,
+            _ = tokio::time::sleep_until(settle_at.unwrap_or_else(Instant::now).into()),
+                if settle_at.is_some() =>
+            {
+                settle(&mut updating, &mut context).await;
+                continue;
+            }
             _ = input_tick.tick() => {
                 context.device.input_mut().pump().await;
                 continue;

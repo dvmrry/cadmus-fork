@@ -27,18 +27,18 @@ When you view a page, Cadmus:
 
 1. Reads **that one page's image** from the archive.
 2. Decodes it into a rendered screen page.
-3. Keeps **up to three** rendered pages in memory — typically the current page
-   plus the previous and next pages when they exist.
+3. Keeps **up to five** rendered pages in memory — typically the current page
+   plus the nearest ones before and after it when they exist.
 
-In **fit-to-page** and **fit-to-width** zoom modes, Cadmus prepares the previous and
-next pages in the background after a turn. Pages outside that window are not
+In **fit-to-page** and **fit-to-width** zoom modes, Cadmus prepares the pages
+around the current one in the background after a turn. Pages outside that window are not
 kept as finished screen images.
 
 ```mermaid
 flowchart TD
   view[View page N] --> read["Read image N<br/>from archive"]
   read --> decode["Decode into a<br/>rendered page"]
-  decode --> window["Memory: previous / current / next<br/>(up to 3 rendered pages)"]
+  decode --> window["Memory: pages around the current one<br/>(up to 5 rendered pages)"]
 ```
 
 The rest of the CBZ stays on disk as zip entries until you navigate to those

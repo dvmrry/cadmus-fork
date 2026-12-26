@@ -24,6 +24,8 @@ pub enum SoftSuspendName {
     Wifi,
     /// Main loop overlap while handling a hub event.
     MainLoop,
+    /// Waiting to redraw quick page turns in full quality.
+    Settle,
     /// Held across process shutdown work.
     Shutdown,
     /// Explicit deep-idle suspend cycle.
@@ -49,6 +51,7 @@ impl SoftSuspendName {
             Self::Rtc => "rtc",
             Self::Wifi => "wifi",
             Self::MainLoop => "main-loop",
+            Self::Settle => "settle",
             Self::Shutdown => "shutdown",
             Self::DeepIdle => "deep-idle",
             Self::Thumbnail => "thumbnail",

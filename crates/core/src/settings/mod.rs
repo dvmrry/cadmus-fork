@@ -787,6 +787,8 @@ pub struct ReaderSettings {
     #[serde(deserialize_with = "deserialize_file_extension_set")]
     pub dithered_kinds: FxHashSet<FileExtension>,
     pub paragraph_breaker: ParagraphBreakerSettings,
+    /// Shows pages turned in quick succession in black and white first.
+    pub fast_page_turns: bool,
     pub refresh_rate: RefreshRateSettings,
 }
 
@@ -971,6 +973,7 @@ impl Default for ReaderSettings {
             .copied()
             .collect(),
             paragraph_breaker: ParagraphBreakerSettings::default(),
+            fast_page_turns: true,
             refresh_rate: RefreshRateSettings::default(),
         }
     }

@@ -69,7 +69,7 @@ use crate::device::ExitStatus;
 use crate::document::file_extension::FileExtension;
 use crate::document::{Location, TextLocation};
 use crate::framebuffer::Framebuffer as _;
-use crate::framebuffer::UpdateMode;
+use crate::framebuffer::{Settle, UpdateMode};
 use crate::frontlight::LightLevels;
 use crate::geom::{Boundary, CycleDir, Dir, LinearDir, Rectangle};
 use crate::gesture::GestureEvent;
@@ -448,6 +448,7 @@ pub async fn process_render_queue(
         render(view, wait, &ids, &mut rects, &mut bgs, context, updating).await;
 
         for rect in rects {
+            limit_updates_in_flight(updating, context).await;
             match context.device.framebuffer_mut().update(&rect, mode) {
                 Ok(token) => {
                     updating.push(UpdateData {
@@ -461,6 +462,56 @@ pub async fn process_render_queue(
                 }
             }
         }
+    }
+}
+
+/// Most updates left unfinished before waiting for one of them.
+///
+/// Flooding the MediaTek driver with updates froze a Libra Colour until its
+/// watchdog rebooted it. Normal use stays well below this limit.
+const MAX_UPDATES_IN_FLIGHT: usize = 8;
+
+/// Makes room for another update, waiting for the oldest one if necessary.
+async fn limit_updates_in_flight(updating: &mut Vec<UpdateData>, context: &AppContext) {
+    updating.retain(|update| !update.has_completed());
+    while updating.len() >= MAX_UPDATES_IN_FLIGHT {
+        let oldest = updating.remove(0);
+        if let Err(error) = context.device.framebuffer().wait(oldest.token).await {
+            error!(token = oldest.token, error = %error, "can't wait for the oldest update");
+        }
+    }
+}
+
+/// How long after the last quick page turn the page is redrawn in full quality.
+///
+/// Longer than [`QUICK_TURN_INTERVAL`], so that it never happens between two
+/// turns of the same series.
+const SETTLE_DELAY: Duration = Duration::from_millis(750);
+
+/// Longest pause between two page turns that count as a quick succession.
+pub(crate) const QUICK_TURN_INTERVAL: Duration = Duration::from_millis(700);
+
+/// Returns when [`settle`] should be called, if it needs to be.
+pub fn settle_deadline(context: &AppContext) -> Option<Instant> {
+    let settle = context.device.framebuffer().settle()?;
+    Some(settle.turned_at + SETTLE_DELAY)
+}
+
+/// Shows the result of quick page turns in full quality.
+///
+/// Nothing is drawn: the framebuffer already holds the full quality page.
+pub async fn settle(updating: &mut Vec<UpdateData>, context: &mut AppContext) {
+    let Some(Settle { rect, mode, .. }) = context.device.framebuffer().settle() else {
+        return;
+    };
+    wait_for_all(updating, context).await;
+    match context.device.framebuffer_mut().update(&rect, mode) {
+        Ok(token) => updating.push(UpdateData {
+            token,
+            rect,
+            time: Instant::now(),
+        }),
+        Err(error) => error!(rect = %rect, error = %error, "can't settle page turns"),
     }
 }
 
@@ -498,7 +549,6 @@ pub enum Event {
     Key(KeyKind),
     Open(Box<Info>),
     OpenHtml(String, Option<String>),
-    LoadPixmap(usize),
     Update(UpdateMode),
     RefreshBookPreview(PathBuf),
     Invalid(PathBuf),

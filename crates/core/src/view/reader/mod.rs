@@ -1,6 +1,7 @@
 mod bottom_bar;
 mod chapter_label;
 mod margin_cropper;
+mod prefetch;
 mod results_bar;
 mod results_label;
 mod statistics;
@@ -8,6 +9,7 @@ mod tool_bar;
 
 use self::bottom_bar::BottomBar;
 use self::margin_cropper::{BUTTON_DIAMETER, MarginCropper};
+use self::prefetch::{PageLayout, Prefetcher, ReadyPage, Request, SharedDocument};
 use self::results_bar::ResultsBar;
 use self::tool_bar::ToolBar;
 use super::top_bar::{TopBar, TopBarVariant};
@@ -50,6 +52,7 @@ use crate::settings::{
 };
 use crate::settings::{HYPHEN_PENALTY, STRETCH_TOLERANCE};
 use crate::unit::{mm_to_px, scale_by_dpi};
+use crate::view::QUICK_TURN_INTERVAL;
 use crate::view::common::{locate, locate_by_id, rlocate};
 use crate::view::common::{toggle_battery_menu, toggle_clock_menu, toggle_main_menu};
 use crate::view::filler::Filler;
@@ -78,9 +81,16 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
 const HISTORY_SIZE: usize = 32;
+
+/// Most page pixmaps kept, unless more than this many are on screen.
+///
+/// Room for the page on screen, two pages ahead, and two behind.
+const CACHED_PAGES: usize = 5;
+
 const RECT_DIST_JITTER: f32 = 24.0;
 const ANNOTATION_DRIFT: u8 = 0x44;
 const HIGHLIGHT_DRIFT: u8 = 0x22;
@@ -90,9 +100,12 @@ pub struct Reader {
     id: Id,
     rect: Rectangle,
     children: Vec<Box<dyn View>>,
-    doc: Arc<Mutex<Box<dyn Document>>>,
-    cache: BTreeMap<usize, Resource>,         // Cached page pixmaps.
-    chunks: Vec<RenderChunk>,                 // Chunks of pages being rendered.
+    doc: SharedDocument,
+    cache: BTreeMap<usize, Resource>, // Cached page pixmaps.
+    prefetcher: Prefetcher,
+    reading_dir: CycleDir,
+    last_turn: Option<Instant>,
+    chunks: Vec<RenderChunk>, // Chunks of pages being rendered.
     text: FxHashMap<usize, Vec<BoundedText>>, // Text of the current chunks.
     annotations: FxHashMap<usize, Vec<Annotation>>, // Annotations for the current chunks.
     noninverted_regions: FxHashMap<usize, Vec<Boundary>>,
@@ -463,7 +476,7 @@ impl Reader {
 
         info!("{}", info.file.path.display());
 
-        let statistics = Statistics::new(&context.database);
+        let mut statistics = Statistics::new(&context.database);
         if let Some(fp) = info.fp {
             statistics
                 .record_event(fp, ReadingEventType::BookOpened)
@@ -478,6 +491,9 @@ impl Reader {
             children: Vec::new(),
             doc: Arc::new(Mutex::new(doc)),
             cache: BTreeMap::new(),
+            prefetcher: Prefetcher::default(),
+            reading_dir: CycleDir::Next,
+            last_turn: None,
             chunks: Vec::new(),
             text: FxHashMap::default(),
             annotations: FxHashMap::default(),
@@ -542,7 +558,7 @@ impl Reader {
             }
         }
 
-        let statistics = Statistics::new(&context.database);
+        let mut statistics = Statistics::new(&context.database);
         if let Some(fp) = info.fp {
             statistics
                 .record_event(fp, ReadingEventType::BookOpened)
@@ -557,6 +573,9 @@ impl Reader {
             children: Vec::new(),
             doc: Arc::new(Mutex::new(Box::new(doc))),
             cache: BTreeMap::new(),
+            prefetcher: Prefetcher::default(),
+            reading_dir: CycleDir::Next,
+            last_turn: None,
             chunks: Vec::new(),
             text: FxHashMap::default(),
             annotations: FxHashMap::default(),
@@ -611,7 +630,7 @@ impl Reader {
         doc.set_margin_width(mm_to_px(0.0, context.device.dpi()) as i32);
         let pages_count = doc.pages_count();
 
-        let statistics = Statistics::new(&context.database);
+        let mut statistics = Statistics::new(&context.database);
         if let Some(fp) = info.fp {
             statistics
                 .record_event(fp, ReadingEventType::BookOpened)
@@ -626,6 +645,9 @@ impl Reader {
             children: Vec::new(),
             doc: Arc::new(Mutex::new(Box::new(doc))),
             cache: BTreeMap::new(),
+            prefetcher: Prefetcher::default(),
+            reading_dir: CycleDir::Next,
+            last_turn: None,
             chunks: Vec::new(),
             text: FxHashMap::default(),
             annotations: FxHashMap::default(),
@@ -652,61 +674,86 @@ impl Reader {
         })
     }
 
+    /// Returns what determines the look of pages besides the document.
+    fn page_layout(&self, context: &AppContext) -> PageLayout {
+        PageLayout {
+            rect: self.rect,
+            cropping_margins: self
+                .info
+                .reader
+                .as_ref()
+                .and_then(|r| r.cropping_margins.clone()),
+            screen_margin_width: self.view_port.margin_width,
+            zoom_mode: self.view_port.zoom_mode,
+            color_samples: context.device.color_samples(),
+        }
+    }
+
+    /// Makes sure the page at `location` is cached.
+    ///
+    /// The prefetcher is asked again once the document is locked, because it
+    /// may have been rendering this very page until then.
     fn load_pixmap(&mut self, location: usize, context: &AppContext) {
         if self.cache.contains_key(&location) {
             return;
         }
 
-        let mut doc = self.doc.lock().unwrap();
-        let cropping_margin = self
-            .info
-            .reader
-            .as_ref()
-            .and_then(|r| r.cropping_margins.as_ref().map(|c| c.margin(location)))
-            .cloned()
-            .unwrap_or_default();
-        let dims = doc.dims(location).unwrap_or((3.0, 4.0));
-        let screen_margin_width = self.view_port.margin_width;
-        let scale = scaling_factor(
-            &self.rect,
-            &cropping_margin,
-            screen_margin_width,
-            dims,
-            self.view_port.zoom_mode,
-        );
-        if let Some((pixmap, _)) = doc.pixmap(
-            Location::Exact(location),
-            scale,
-            context.device.color_samples(),
-        ) {
-            let frame = rect![
-                (cropping_margin.left * pixmap.width as f32).ceil() as i32,
-                (cropping_margin.top * pixmap.height as f32).ceil() as i32,
-                ((1.0 - cropping_margin.right) * pixmap.width as f32).floor() as i32,
-                ((1.0 - cropping_margin.bottom) * pixmap.height as f32).floor() as i32
-            ];
-            self.cache.insert(
-                location,
-                Resource {
-                    pixmap,
-                    frame,
-                    scale,
-                },
-            );
-        } else {
-            let width = (dims.0 as f32 * scale).max(1.0) as u32;
-            let height = (dims.1 as f32 * scale).max(1.0) as u32;
-            let pixmap = Pixmap::empty(width, height, context.device.color_samples());
-            let frame = pixmap.rect();
-            self.cache.insert(
-                location,
-                Resource {
-                    pixmap,
-                    frame,
-                    scale,
-                },
-            );
+        if let Some(page) = self.prefetcher.take(location) {
+            self.keep_page(location, page);
+            return;
         }
+
+        let doc = Arc::clone(&self.doc);
+        let mut doc = doc.lock().unwrap();
+        if let Some(page) = self.prefetcher.take(location) {
+            self.keep_page(location, page);
+            return;
+        }
+
+        let resource = self.page_layout(context).render(doc.as_mut(), location);
+        self.cache.insert(location, resource);
+    }
+
+    fn keep_page(&mut self, location: usize, page: ReadyPage) {
+        self.cache.insert(location, page.resource);
+        self.text.entry(location).or_insert(page.words);
+    }
+
+    fn keep_ready_pages(&mut self) {
+        for (location, page) in self.prefetcher.take_ready() {
+            self.keep_page(location, page);
+        }
+    }
+
+    /// Discards every rendered page.
+    ///
+    /// Must be called after the document was updated, so that no page rendered
+    /// from its previous state is kept.
+    fn discard_pages(&mut self) {
+        self.cache.clear();
+        self.prefetcher.invalidate();
+    }
+
+    /// Returns the location next to `location`, without waiting for the
+    /// document if the prefetcher already asked it.
+    fn neighbor(&self, location: usize, dir: CycleDir) -> Option<usize> {
+        self.prefetcher.neighbor(location, dir).unwrap_or_else(|| {
+            self.doc.lock().unwrap().resolve_location(match dir {
+                CycleDir::Next => Location::Next(location),
+                CycleDir::Previous => Location::Previous(location),
+            })
+        })
+    }
+
+    /// Returns the update mode for a page turn happening now, `None` for the
+    /// regular one.
+    fn page_turn_mode(&mut self, context: &AppContext) -> Option<UpdateMode> {
+        let now = Instant::now();
+        let is_quick = self
+            .last_turn
+            .replace(now)
+            .is_some_and(|last_turn| now.duration_since(last_turn) < QUICK_TURN_INTERVAL);
+        (is_quick && context.settings.reader.fast_page_turns).then_some(UpdateMode::Turn)
     }
 
     fn load_text(&mut self, location: usize) {
@@ -748,9 +795,7 @@ impl Reader {
             if should_record_page_turn(self.current_page, location)
                 && let Some(fp) = self.info.fp
             {
-                self.statistics
-                    .record_event(fp, ReadingEventType::PageTurn)
-                    .await;
+                self.statistics.record_page_turn(fp);
             }
 
             self.current_page = location;
@@ -897,6 +942,7 @@ impl Reader {
             return;
         }
 
+        self.keep_ready_pages();
         let mut next_top_offset = self.view_port.page_offset.y + delta_y;
         let mut location = self.current_page;
 
@@ -905,10 +951,7 @@ impl Reader {
                 let max_top_offset = self.cache[&location].frame.height().saturating_sub(1) as i32;
 
                 if next_top_offset < 0 {
-                    let mut doc = self.doc.lock().unwrap();
-                    if let Some(previous_location) =
-                        doc.resolve_location(Location::Previous(location))
-                    {
+                    if let Some(previous_location) = self.neighbor(location, CycleDir::Previous) {
                         if !self.cache.contains_key(&previous_location) {
                             return;
                         }
@@ -919,8 +962,7 @@ impl Reader {
                         next_top_offset = 0;
                     }
                 } else if next_top_offset > max_top_offset {
-                    let mut doc = self.doc.lock().unwrap();
-                    if let Some(next_location) = doc.resolve_location(Location::Next(location)) {
+                    if let Some(next_location) = self.neighbor(location, CycleDir::Next) {
                         if !self.cache.contains_key(&next_location) {
                             return;
                         }
@@ -972,9 +1014,7 @@ impl Reader {
 
         if location_changed {
             if let Some(fp) = self.info.fp {
-                self.statistics
-                    .record_event(fp, ReadingEventType::PageTurn)
-                    .await;
+                self.statistics.record_page_turn(fp);
             }
 
             if let Some(ref mut s) = self.search {
@@ -1047,9 +1087,8 @@ impl Reader {
                                 if height >= available_height {
                                     break;
                                 }
-                                let mut doc = self.doc.lock().unwrap();
                                 if let Some(previous_location) =
-                                    doc.resolve_location(Location::Previous(location))
+                                    self.neighbor(location, CycleDir::Previous)
                                 {
                                     location = previous_location;
                                 } else {
@@ -1086,11 +1125,8 @@ impl Reader {
                                     (self.view_port.page_offset.y - available_height).max(0);
                                 Location::Exact(current_page)
                             } else {
-                                let previous_location = self
-                                    .doc
-                                    .lock()
-                                    .unwrap()
-                                    .resolve_location(Location::Previous(current_page));
+                                let previous_location =
+                                    self.neighbor(current_page, CycleDir::Previous);
                                 if let Some(location) = previous_location {
                                     self.load_pixmap(location, context);
                                     let frame = self.cache[&location].frame;
@@ -1146,8 +1182,11 @@ impl Reader {
                     }
                 },
             };
-            let mut doc = self.doc.lock().unwrap();
-            doc.resolve_location(neighloc)
+            match neighloc {
+                Location::Next(from) => self.neighbor(from, CycleDir::Next),
+                Location::Previous(from) => self.neighbor(from, CycleDir::Previous),
+                location => self.doc.lock().unwrap().resolve_location(location),
+            }
         };
         match loc {
             Some(location)
@@ -1156,9 +1195,7 @@ impl Reader {
                 if location != current_page
                     && let Some(fp) = self.info.fp
                 {
-                    self.statistics
-                        .record_event(fp, ReadingEventType::PageTurn)
-                        .await;
+                    self.statistics.record_page_turn(fp);
                 }
 
                 if let Some(ref mut s) = self.search {
@@ -1168,7 +1205,9 @@ impl Reader {
                 self.current_page = location;
                 self.selection = None;
                 self.state = State::Idle;
-                self.update(None, hub, rq, context);
+                self.reading_dir = dir;
+                let update_mode = self.page_turn_mode(context);
+                self.update(update_mode, hub, rq, context);
                 self.update_bottom_bar(rq);
 
                 if self.search.is_some() {
@@ -1442,10 +1481,14 @@ impl Reader {
         }
     }
 
+    /// Lays out the current page and schedules drawing it.
+    ///
+    /// `_hub` is unused: it is kept so that the many callers stay identical to
+    /// the upstream project's and keep merging cleanly.
     fn update(
         &mut self,
         update_mode: Option<UpdateMode>,
-        hub: &Hub,
+        _hub: &Hub,
         rq: &mut RenderQueue,
         context: &AppContext,
     ) {
@@ -1469,6 +1512,7 @@ impl Reader {
             }
         });
 
+        self.keep_ready_pages();
         self.chunks.clear();
         let mut location = self.current_page;
         let smw = self.view_port.margin_width;
@@ -1508,15 +1552,10 @@ impl Reader {
                             scale,
                         });
                         height += frame.height() as i32;
-                        if let Ok(mut doc) = self.doc.lock() {
-                            if let Some(next_location) =
-                                doc.resolve_location(Location::Next(location))
-                            {
-                                location = next_location;
-                            } else {
-                                break;
-                            }
-                        }
+                        let Some(next_location) = self.neighbor(location, CycleDir::Next) else {
+                            break;
+                        };
+                        location = next_location;
                     }
                     if height > available_height {
                         if let Some(last_chunk) = self.chunks.last_mut() {
@@ -1587,41 +1626,36 @@ impl Reader {
         let first_location = self.chunks.first().map(|c| c.location).unwrap();
         let last_location = self.chunks.last().map(|c| c.location).unwrap();
 
-        while self.cache.len() > 3 {
+        while self.cache.len() > CACHED_PAGES {
             let left_count = self.cache.range(..first_location).count();
             let right_count = self.cache.range(last_location + 1..).count();
-            let extremum = if left_count >= right_count {
-                self.cache.keys().next().cloned().unwrap()
+            if left_count + right_count == 0 {
+                break;
+            }
+            if left_count >= right_count {
+                self.cache.pop_first();
             } else {
-                self.cache.keys().next_back().cloned().unwrap()
-            };
-            self.cache.remove(&extremum);
+                self.cache.pop_last();
+            }
+        }
+        if self.selection.is_none() {
+            self.text
+                .retain(|location, _| self.cache.contains_key(location));
         }
 
         self.update_annotations();
         self.update_noninverted_regions(context.device.framebuffer().inverted());
 
-        if self.view_port.zoom_mode == ZoomMode::FitToPage
-            || self.view_port.zoom_mode == ZoomMode::FitToWidth
-        {
-            let doc2 = self.doc.clone();
-            let hub2 = hub.clone();
-            crate::runtime::spawn_blocking(move || {
-                let mut doc = doc2.lock().unwrap();
-                if let Some(next_location) = doc.resolve_location(Location::Next(last_location)) {
-                    hub2.send((Event::LoadPixmap(next_location)).into()).ok();
-                }
-            });
-            let doc3 = self.doc.clone();
-            let hub3 = hub.clone();
-            crate::runtime::spawn_blocking(move || {
-                let mut doc = doc3.lock().unwrap();
-                if let Some(previous_location) =
-                    doc.resolve_location(Location::Previous(first_location))
-                {
-                    hub3.send((Event::LoadPixmap(previous_location)).into())
-                        .ok();
-                }
+        if matches!(
+            self.view_port.zoom_mode,
+            ZoomMode::FitToPage | ZoomMode::FitToWidth
+        ) {
+            self.prefetcher.request(Request {
+                doc: Arc::clone(&self.doc),
+                layout: self.page_layout(context),
+                shown: (first_location, last_location),
+                dir: self.reading_dir,
+                cached: self.cache.keys().copied().collect(),
             });
         }
     }
@@ -3303,7 +3337,7 @@ impl Reader {
             }
         }
 
-        self.cache.clear();
+        self.discard_pages();
         self.text.clear();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
@@ -3340,7 +3374,7 @@ impl Reader {
             }
         }
 
-        self.cache.clear();
+        self.discard_pages();
         self.text.clear();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
@@ -3377,7 +3411,7 @@ impl Reader {
             }
         }
 
-        self.cache.clear();
+        self.discard_pages();
         self.text.clear();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
@@ -3414,7 +3448,7 @@ impl Reader {
             }
         }
 
-        self.cache.clear();
+        self.discard_pages();
         self.text.clear();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
@@ -3472,7 +3506,7 @@ impl Reader {
         }
 
         self.text.clear();
-        self.cache.clear();
+        self.discard_pages();
         self.update(None, hub, rq, context);
         self.update_tool_bar(rq, context);
         self.update_bottom_bar(rq);
@@ -3546,7 +3580,7 @@ impl Reader {
         if reset_page_offset {
             self.view_port.page_offset = pt!(0, 0);
         }
-        self.cache.clear();
+        self.discard_pages();
         self.update(None, hub, rq, context);
     }
 
@@ -3610,7 +3644,7 @@ impl Reader {
                 *c.margin_mut(index) = margin.clone();
             }
         }
-        self.cache.clear();
+        self.discard_pages();
         self.update(None, hub, rq, context);
     }
 
@@ -4704,10 +4738,6 @@ impl View for Reader {
                 self.update(Some(mode), hub, rq, context);
                 true
             }
-            Event::LoadPixmap(location) => {
-                self.load_pixmap(location, context);
-                true
-            }
             Event::Submit(ViewId::GoToPageInput, ref text) => {
                 let re = Regex::new(r#"^([-+'])?(.+)$"#).unwrap();
                 if let Some(caps) = re.captures(text) {
@@ -5261,7 +5291,7 @@ impl View for Reader {
                 if let Some(r) = self.info.reader.as_mut() {
                     r.cropping_margins = None;
                 }
-                self.cache.clear();
+                self.discard_pages();
                 self.update(None, hub, rq, context);
                 true
             }
@@ -5561,6 +5591,8 @@ impl View for Reader {
                 &BLACK,
             );
         }
+
+        self.prefetcher.launch();
     }
 
     fn render_rect(&self, rect: &Rectangle) -> Rectangle {
@@ -5744,7 +5776,7 @@ impl View for Reader {
             self.text.clear();
         }
 
-        self.cache.clear();
+        self.discard_pages();
         self.update(Some(UpdateMode::Full), hub, rq, context);
     }
 
