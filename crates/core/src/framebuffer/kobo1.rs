@@ -142,6 +142,71 @@ impl KoboFramebuffer1 {
         }
     }
 
+    /// Builds a 32-bit framebuffer over anonymous memory, for tests and benchmarks.
+    ///
+    /// Drawing runs the same code as on the panel. Updates fail, because no
+    /// driver is attached.
+    #[cfg(any(test, feature = "bench"))]
+    pub fn in_memory(
+        width: u32,
+        height: u32,
+        mark: u8,
+        color_samples: usize,
+    ) -> Result<KoboFramebuffer1, Error> {
+        let file = OpenOptions::new().read(true).write(true).open("/dev/null")?;
+        let mut var_info = fb_var_screeninfo {
+            xres: width,
+            yres: height,
+            xres_virtual: width,
+            yres_virtual: height,
+            bits_per_pixel: 32,
+            ..Default::default()
+        };
+        var_info.red.offset = 16;
+        let fix_info = fb_fix_screeninfo {
+            line_length: 4 * width,
+            smem_len: 4 * width * height,
+            ..Default::default()
+        };
+        let frame_size = fix_info.smem_len as libc::size_t;
+        let frame = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                frame_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if frame == libc::MAP_FAILED {
+            return Err(Error::from(io::Error::last_os_error()).context("can't map memory"));
+        }
+        Ok(KoboFramebuffer1 {
+            file: Arc::new(file),
+            frame,
+            frame_size,
+            token: 1,
+            flags: 0,
+            monochrome: false,
+            dithered: false,
+            inverted: false,
+            transform: transform_identity,
+            set_pixel_rgb: set_pixel_rgb_32,
+            get_pixel_rgb: get_pixel_rgb_32,
+            as_rgb: as_rgb_32,
+            red_index: 2,
+            green_index: 1,
+            blue_index: 0,
+            bytes_per_pixel: 4,
+            var_info,
+            fix_info,
+            mark,
+            color_samples,
+            model: crate::device::kobo::Model::LibraColour,
+        })
+    }
+
     /// Seeds the next update marker with a per-invocation baseline for benchmarks.
     ///
     /// Using a fresh baseline keeps markers from earlier runs or other writers
