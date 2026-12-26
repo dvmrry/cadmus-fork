@@ -77,6 +77,17 @@ Open `target/kobo-bench/<name>/criterion/report/index.html` afterwards.
 The benchmark binary runs on the Kobo, away from the source tree. The rules for
 fixtures and scratch data are in `crates/core/benches/AGENTS.md`.
 
+## Page turn benchmark
+
+`page_turn` measures the CPU work of showing a page: composing a rendered page
+into a 32-bit framebuffer the size of a Libra Colour's, drawing glyphs, and
+rendering a page of text. The `per_pixel` cases use the generic framebuffer
+path, the `rows` cases the one used on the device, so one run compares both.
+
+```sh
+cadmuscli kobo bench --bench page_turn
+```
+
 ## E-ink update benchmark
 
 `eink_update` measures raw panel update latency on a Kobo: the time from update

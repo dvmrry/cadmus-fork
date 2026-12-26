@@ -19,7 +19,8 @@
 //! `du/none/strip/cfa_on/wait_complete`.
 //!
 //! Waveforms: `a2` (A2), `a2_pen` (A2 with `HWTCON_FLAG_FORCE_A2_OUTPUT`, the pen
-//! path `UpdateMode::FastMono` uses on MediaTek), `du`, `gl16`, `gc16`.
+//! path `UpdateMode::FastMono` uses on MediaTek), `du`, `gl16`, `gc16`, and the
+//! colour waveforms `gcc16` and `glrc16`, skipped on panels without colour.
 //!
 //! Dithering modes are the MediaTek Y8 families, passed as the update's
 //! `dither_mode`. Values come from FBInk `eink/mtk-kobo.h` and KOReader
@@ -58,8 +59,8 @@ use cadmus_core::framebuffer::{
     HWTCON_FLAG_USE_DITHERING_Y8_Y1_B, HWTCON_FLAG_USE_DITHERING_Y8_Y1_Q,
     HWTCON_FLAG_USE_DITHERING_Y8_Y1_S, HWTCON_FLAG_USE_DITHERING_Y8_Y4_B,
     HWTCON_FLAG_USE_DITHERING_Y8_Y4_Q, HWTCON_FLAG_USE_DITHERING_Y8_Y4_S, HWTCON_WAVEFORM_MODE_A2,
-    HWTCON_WAVEFORM_MODE_DU, HWTCON_WAVEFORM_MODE_GC16, HWTCON_WAVEFORM_MODE_GL16,
-    KoboFramebuffer1, WHITE,
+    HWTCON_WAVEFORM_MODE_DU, HWTCON_WAVEFORM_MODE_GC16, HWTCON_WAVEFORM_MODE_GCC16,
+    HWTCON_WAVEFORM_MODE_GL16, HWTCON_WAVEFORM_MODE_GLRC16, KoboFramebuffer1, WHITE,
 };
 use cadmus_core::geom::{Point, Rectangle};
 use criterion::Criterion;
@@ -142,10 +143,27 @@ enum Waveform {
     Gl16,
     /// GC16 waveform.
     Gc16,
+    /// GCC16 waveform, the full refresh for colour.
+    Gcc16,
+    /// GLRC16 waveform, the partial refresh for colour.
+    Glrc16,
 }
 
 impl Waveform {
-    const ALL: [Self; 5] = [Self::A2, Self::A2Pen, Self::Du, Self::Gl16, Self::Gc16];
+    const ALL: [Self; 7] = [
+        Self::A2,
+        Self::A2Pen,
+        Self::Du,
+        Self::Gl16,
+        Self::Gc16,
+        Self::Gcc16,
+        Self::Glrc16,
+    ];
+
+    /// Reports whether the waveform exists only on colour panels.
+    fn needs_colour(self) -> bool {
+        matches!(self, Self::Gcc16 | Self::Glrc16)
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -154,6 +172,8 @@ impl Waveform {
             Self::Du => "du",
             Self::Gl16 => "gl16",
             Self::Gc16 => "gc16",
+            Self::Gcc16 => "gcc16",
+            Self::Glrc16 => "glrc16",
         }
     }
 
@@ -163,6 +183,8 @@ impl Waveform {
             Self::Du => HWTCON_WAVEFORM_MODE_DU,
             Self::Gl16 => HWTCON_WAVEFORM_MODE_GL16,
             Self::Gc16 => HWTCON_WAVEFORM_MODE_GC16,
+            Self::Gcc16 => HWTCON_WAVEFORM_MODE_GCC16,
+            Self::Glrc16 => HWTCON_WAVEFORM_MODE_GLRC16,
         }
     }
 
@@ -342,7 +364,8 @@ impl Case {
     }
 
     fn unsupported(&self, colour: bool) -> Option<&'static str> {
-        (matches!(self.cfa, Cfa::Off) && !colour).then_some("panel has no colour processing")
+        ((matches!(self.cfa, Cfa::Off) || self.waveform.needs_colour()) && !colour)
+            .then_some("panel has no colour processing")
     }
 }
 

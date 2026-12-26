@@ -298,7 +298,7 @@ impl Framebuffer for KoboFramebuffer2 {
 
         let mut waveform_mode = match mode {
             UpdateMode::Gui => EINK_GL16_MODE,
-            UpdateMode::Partial => EINK_GLR16_MODE,
+            UpdateMode::Partial | UpdateMode::Turn => EINK_GLR16_MODE,
             UpdateMode::Full => {
                 monochrome = false;
                 EINK_GC16_MODE

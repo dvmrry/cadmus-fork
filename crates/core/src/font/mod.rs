@@ -1941,13 +1941,19 @@ impl Font {
                     pos + glyph.offset + pt!((*glyph_slot).bitmap_left, -(*glyph_slot).bitmap_top);
                 let bitmap = &(*glyph_slot).bitmap;
 
-                for y in 0..bitmap.rows as i32 {
-                    for x in 0..bitmap.width as i32 {
-                        let blackness = *bitmap.buffer.offset((bitmap.pitch * y + x) as isize);
-                        let alpha = blackness as f32 / 255.0;
-                        let pt = top_left + pt!(x, y);
-                        fb.set_blended_pixel(pt.x as u32, pt.y as u32, color, alpha);
-                    }
+                let pitch = bitmap.pitch as usize;
+                if bitmap.rows > 0 && bitmap.width > 0 {
+                    let coverage = std::slice::from_raw_parts(
+                        bitmap.buffer as *const u8,
+                        pitch * (bitmap.rows as usize - 1) + bitmap.width as usize,
+                    );
+                    fb.draw_mask(
+                        coverage,
+                        pitch,
+                        (bitmap.width as u32, bitmap.rows as u32),
+                        top_left,
+                        color,
+                    );
                 }
 
                 pos += glyph.advance;

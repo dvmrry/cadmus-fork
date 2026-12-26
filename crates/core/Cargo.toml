@@ -146,6 +146,11 @@ harness = false
 required-features = ["bench"]
 
 [[bench]]
+name = "page_turn"
+harness = false
+required-features = ["bench"]
+
+[[bench]]
 name = "logs"
 harness = false
 required-features = ["bench"]

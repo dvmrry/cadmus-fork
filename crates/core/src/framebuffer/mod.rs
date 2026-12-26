@@ -1,3 +1,10 @@
+cfg_select! {
+    feature = "bench" => { pub mod blit; }
+    any(test, feature = "kobo", all(docsrs, target_os = "linux")) => { mod blit; }
+    _ => {}
+}
+#[cfg(any(feature = "kobo", all(docsrs, target_os = "linux")))]
+mod hwtcon;
 mod image;
 #[cfg(any(feature = "kobo", all(docsrs, target_os = "linux")))]
 mod ion_sys;
@@ -18,10 +25,16 @@ pub use mxcfb_sys::{
     HWTCON_FLAG_USE_DITHERING_Y8_Y1_Q, HWTCON_FLAG_USE_DITHERING_Y8_Y1_S,
     HWTCON_FLAG_USE_DITHERING_Y8_Y4_B, HWTCON_FLAG_USE_DITHERING_Y8_Y4_Q,
     HWTCON_FLAG_USE_DITHERING_Y8_Y4_S, HWTCON_WAVEFORM_MODE_A2, HWTCON_WAVEFORM_MODE_DU,
-    HWTCON_WAVEFORM_MODE_GC16, HWTCON_WAVEFORM_MODE_GL16,
+    HWTCON_WAVEFORM_MODE_GC16, HWTCON_WAVEFORM_MODE_GCC16, HWTCON_WAVEFORM_MODE_GL16,
+    HWTCON_WAVEFORM_MODE_GLRC16,
 };
 #[cfg(any(feature = "kobo", all(docsrs, target_os = "linux")))]
 mod sunxi_sys;
+cfg_select! {
+    feature = "bench" => { pub mod tiles; }
+    any(test, feature = "kobo", all(docsrs, target_os = "linux")) => { mod tiles; }
+    _ => {}
+}
 mod transform;
 
 cfg_select! {
@@ -31,6 +44,7 @@ cfg_select! {
 use crate::geom::{BorderSpec, ColorSource, CornerSpec, Vec2};
 use crate::geom::{Point, Rectangle, lerp, nearest_segment_point, surface_area};
 use anyhow::Error;
+use std::time::Instant;
 
 pub use self::image::Pixmap;
 #[cfg(all(test, feature = "kobo", target_os = "linux"))]
@@ -53,6 +67,20 @@ pub enum UpdateMode {
     Full,
     Fast,
     FastMono,
+    /// A page turn in quick succession: black and white only, as fast as the
+    /// panel allows, followed by [`Framebuffer::settle`] once the user stops.
+    ///
+    /// Drivers without support for it treat it as [`UpdateMode::Partial`].
+    Turn,
+}
+
+/// An update that is still needed to show quick page turns in full quality.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct Settle {
+    pub rect: Rectangle,
+    pub mode: UpdateMode,
+    /// When the last quick page turn was sent to the panel.
+    pub turned_at: Instant,
 }
 
 /// Drawing and e-ink update surface.
@@ -68,6 +96,15 @@ pub trait Framebuffer {
     fn shift_region(&mut self, rect: &Rectangle, drift: u8);
     fn update(&mut self, rect: &Rectangle, mode: UpdateMode) -> Result<u32, Error>;
     async fn wait(&self, token: u32) -> Result<i32, Error>;
+
+    /// Returns the update still needed to show the last [`UpdateMode::Turn`]
+    /// updates in full quality, if any.
+    ///
+    /// The framebuffer already holds the full quality image, so sending the
+    /// returned update is enough: nothing has to be drawn again.
+    fn settle(&self) -> Option<Settle> {
+        None
+    }
 
     /// Submits an update with explicit waveform, dither mode and driver flags.
     ///
@@ -294,6 +331,28 @@ pub trait Framebuffer {
                 let py = y + pt.y as u32;
                 let alpha = (255.0 - pixmap.get_pixel(x, y).gray() as f32) / 255.0;
                 self.set_blended_pixel(px as u32, py as u32, color, alpha);
+            }
+        }
+    }
+
+    /// Blends `color` through an 8-bit coverage mask, such as a rendered glyph.
+    ///
+    /// `coverage` holds rows `pitch` bytes apart, 255 meaning fully covered.
+    fn draw_mask(
+        &mut self,
+        coverage: &[u8],
+        pitch: usize,
+        (width, height): (u32, u32),
+        position: Point,
+        color: Color,
+    ) {
+        for y in 0..height {
+            let row = &coverage[y as usize * pitch..][..width as usize];
+            for (x, &level) in row.iter().enumerate() {
+                if level > 0 {
+                    let pt = position + pt!(x as i32, y as i32);
+                    self.set_blended_pixel(pt.x as u32, pt.y as u32, color, level as f32 / 255.0);
+                }
             }
         }
     }
@@ -543,6 +602,78 @@ impl<T: Framebuffer + ?Sized> Framebuffer for Box<T> {
     }
     async fn wait(&self, token: u32) -> Result<i32, Error> {
         (**self).wait(token).await
+    }
+    fn settle(&self) -> Option<Settle> {
+        (**self).settle()
+    }
+    fn draw_rectangle(&mut self, rect: &Rectangle, color: Color) {
+        (**self).draw_rectangle(rect, color);
+    }
+    fn draw_blended_rectangle(&mut self, rect: &Rectangle, color: Color, alpha: f32) {
+        (**self).draw_blended_rectangle(rect, color, alpha);
+    }
+    fn draw_rectangle_outline(&mut self, rect: &Rectangle, border: &BorderSpec) {
+        (**self).draw_rectangle_outline(rect, border);
+    }
+    fn draw_pixmap(&mut self, pixmap: &Pixmap, pt: Point) {
+        (**self).draw_pixmap(pixmap, pt);
+    }
+    fn draw_framed_pixmap(&mut self, pixmap: &Pixmap, rect: &Rectangle, pt: Point) {
+        (**self).draw_framed_pixmap(pixmap, rect, pt);
+    }
+    fn draw_framed_pixmap_contrast(
+        &mut self,
+        pixmap: &Pixmap,
+        rect: &Rectangle,
+        pt: Point,
+        exponent: f32,
+        gray: f32,
+    ) {
+        (**self).draw_framed_pixmap_contrast(pixmap, rect, pt, exponent, gray);
+    }
+    fn draw_framed_pixmap_halftone(&mut self, pixmap: &Pixmap, rect: &Rectangle, pt: Point) {
+        (**self).draw_framed_pixmap_halftone(pixmap, rect, pt);
+    }
+    fn draw_blended_pixmap(&mut self, pixmap: &Pixmap, pt: Point, color: Color) {
+        (**self).draw_blended_pixmap(pixmap, pt, color);
+    }
+    fn draw_mask(
+        &mut self,
+        coverage: &[u8],
+        pitch: usize,
+        dims: (u32, u32),
+        position: Point,
+        color: Color,
+    ) {
+        (**self).draw_mask(coverage, pitch, dims, position, color);
+    }
+    fn draw_rounded_rectangle(&mut self, rect: &Rectangle, corners: &CornerSpec, color: Color) {
+        (**self).draw_rounded_rectangle(rect, corners, color);
+    }
+    fn draw_rounded_rectangle_with_border(
+        &mut self,
+        rect: &Rectangle,
+        corners: &CornerSpec,
+        border: &BorderSpec,
+        color: &dyn ColorSource,
+    ) {
+        (**self).draw_rounded_rectangle_with_border(rect, corners, border, color);
+    }
+    fn draw_triangle(&mut self, triangle: &[Point], color: Color) {
+        (**self).draw_triangle(triangle, color);
+    }
+    fn draw_disk(&mut self, center: Point, radius: i32, color: Color) {
+        (**self).draw_disk(center, radius, color);
+    }
+    fn draw_segment(
+        &mut self,
+        start: Point,
+        end: Point,
+        start_radius: f32,
+        end_radius: f32,
+        color: Color,
+    ) {
+        (**self).draw_segment(start, end, start_radius, end_radius, color);
     }
     #[cfg(feature = "bench")]
     fn send_update_raw(

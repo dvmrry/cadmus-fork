@@ -2423,6 +2423,7 @@ impl Engine {
     ) -> Option<Pixmap> {
         let width = (self.dims.0 as f32 * scale_factor) as u32;
         let height = (self.dims.1 as f32 * scale_factor) as u32;
+        let samples = if is_colorless(page) { 1 } else { samples };
         let mut fb = Pixmap::try_new(width, height, samples)?;
 
         for dc in page {
@@ -2485,6 +2486,21 @@ impl Engine {
 
         Some(fb)
     }
+}
+
+/// Reports whether drawing `page` can only produce shades of gray.
+///
+/// Images count as coloured, because they aren't decoded yet.
+fn is_colorless(page: &[DrawCommand]) -> bool {
+    page.iter().all(|command| match command {
+        DrawCommand::Text(TextCommand { color, .. })
+        | DrawCommand::ExtraText(TextCommand { color, .. }) => {
+            let [red, green, blue] = color.rgb();
+            red == green && green == blue
+        }
+        DrawCommand::Image(_) => false,
+        _ => true,
+    })
 }
 
 /// Grows `bounds` to cover `rect`.

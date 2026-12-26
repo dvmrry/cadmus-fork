@@ -135,6 +135,25 @@ impl Pixmap {
         Ok(buffer)
     }
 
+    /// Drops the colour channels when every pixel is a shade of gray.
+    ///
+    /// A third of the memory is left to keep around and to read when drawing.
+    pub fn into_gray_if_colorless(self) -> Pixmap {
+        let (pixels, _) = self.data.as_chunks::<3>();
+        if self.samples != 3
+            || self.data.is_empty()
+            || pixels.iter().any(|[r, g, b]| r != g || g != b)
+        {
+            return self;
+        }
+        Pixmap {
+            width: self.width,
+            height: self.height,
+            samples: 1,
+            data: pixels.iter().map(|[level, ..]| *level).collect(),
+        }
+    }
+
     #[inline]
     pub fn get_pixel(&self, x: u32, y: u32) -> Color {
         if self.data.is_empty() {

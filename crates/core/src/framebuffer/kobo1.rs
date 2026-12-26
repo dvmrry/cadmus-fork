@@ -1,10 +1,14 @@
+use super::blit::{ChannelOrder, Surface, contrast_curve, is_colored};
+use super::hwtcon::{self, TurnTracker};
+use super::image::Pixmap;
 use super::linuxfb_sys::*;
 use super::mxcfb_sys::*;
+use super::tiles::ColorTiles;
 use super::transform::*;
-use super::{Framebuffer, UpdateMode};
+use super::{Framebuffer, Settle, UpdateMode};
 use crate::color::Color;
 use crate::device::linux::sys::{fb_fix_screeninfo, fb_var_screeninfo};
-use crate::geom::Rectangle;
+use crate::geom::{Point, Rectangle};
 use anyhow::{Context, Error};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -66,6 +70,8 @@ pub struct KoboFramebuffer1 {
     mark: u8,
     color_samples: usize,
     model: crate::device::kobo::Model,
+    tiles: ColorTiles,
+    turns: TurnTracker,
 }
 
 unsafe impl Send for KoboFramebuffer1 {}
@@ -138,6 +144,8 @@ impl KoboFramebuffer1 {
                 mark,
                 color_samples,
                 model,
+                tiles: ColorTiles::new(var_info.xres, var_info.yres),
+                turns: TurnTracker::default(),
             })
         }
     }
@@ -155,8 +163,110 @@ impl KoboFramebuffer1 {
         unsafe { slice::from_raw_parts(self.frame as *const u8, self.frame_size) }
     }
 
+    /// Chooses the update and waveform modes for the `mxcfb` drivers.
+    fn mxcfb_modes(
+        &self,
+        mode: UpdateMode,
+        flags: &mut u32,
+        monochrome: &mut bool,
+        dithered: &mut bool,
+    ) -> (u32, u32) {
+        let mark = self.mark;
+        let (update_mode, mut waveform_mode) = match mode {
+            UpdateMode::Gui => (UPDATE_MODE_PARTIAL, WAVEFORM_MODE_AUTO),
+            UpdateMode::Partial | UpdateMode::Turn => {
+                if mark >= 7 {
+                    (UPDATE_MODE_PARTIAL, NTX_WFM_MODE_GLR16)
+                } else if self.model == crate::device::kobo::Model::Aura {
+                    *flags |= EPDC_FLAG_USE_AAD;
+                    (UPDATE_MODE_FULL, NTX_WFM_MODE_GLD16)
+                } else {
+                    (UPDATE_MODE_PARTIAL, WAVEFORM_MODE_AUTO)
+                }
+            }
+            UpdateMode::Full => {
+                *monochrome = false;
+                (UPDATE_MODE_FULL, NTX_WFM_MODE_GC16)
+            }
+            UpdateMode::Fast => (UPDATE_MODE_PARTIAL, NTX_WFM_MODE_A2),
+            UpdateMode::FastMono => {
+                *flags |= EPDC_FLAG_FORCE_MONOCHROME;
+                (UPDATE_MODE_PARTIAL, NTX_WFM_MODE_A2)
+            }
+        };
+
+        if *monochrome {
+            if mark >= 7 {
+                if waveform_mode != NTX_WFM_MODE_A2 {
+                    waveform_mode = NTX_WFM_MODE_DU;
+                    *dithered = true;
+                }
+            } else {
+                waveform_mode = NTX_WFM_MODE_A2;
+            }
+        }
+
+        if self.inverted && mark >= 9 {
+            if waveform_mode == NTX_WFM_MODE_GLR16 {
+                waveform_mode = NTX_WFM_MODE_GLKW16;
+            } else if waveform_mode == NTX_WFM_MODE_GC16 {
+                waveform_mode = NTX_WFM_MODE_GCK16;
+            }
+        }
+
+        (update_mode, waveform_mode)
+    }
+
+    /// Returns the framebuffer as rows of 32-bit pixels.
+    ///
+    /// `None` means that pixels have to be written one by one, because of their
+    /// depth or because each one goes through a position-dependent transform.
+    fn surface(&mut self) -> Option<Surface<'_>> {
+        if self.bytes_per_pixel != 4 || (self.mark < 7 && self.dithered) {
+            return None;
+        }
+        let (width, height) = self.dims();
+        let stride = self.fix_info.line_length as usize / 4;
+        let start = self.var_info.yoffset as usize * stride + self.var_info.xoffset as usize;
+        let end = start + (height as usize - 1) * stride + width as usize;
+        if end * 4 > self.fix_info.smem_len as usize {
+            return None;
+        }
+        // The mapping is page-aligned, `smem_len` bytes long and only borrowed
+        // through `self`; the range was checked above.
+        let pixels =
+            unsafe { slice::from_raw_parts_mut((self.frame as *mut u32).add(start), end - start) };
+        let order = if self.red_index == 2 {
+            ChannelOrder::Bgr
+        } else {
+            ChannelOrder::Rgb
+        };
+        Some(Surface::new(
+            pixels,
+            stride,
+            (width, height),
+            order,
+            &mut self.tiles,
+        ))
+    }
+
+    /// Forgets what is on screen, after something else may have drawn on it.
+    fn reset_content_tracking(&mut self) {
+        self.tiles = ColorTiles::new(self.var_info.xres, self.var_info.yres);
+        self.turns = TurnTracker::default();
+    }
+
+    fn write_pixel(&mut self, x: u32, y: u32, color: Color) {
+        let rgb = color.rgb();
+        if is_colored(rgb) {
+            self.tiles.mark(x, y);
+        }
+        (self.set_pixel_rgb)(self, x, y, rgb);
+    }
+
     fn refresh_var_info(&mut self) -> Result<(), Error> {
         self.var_info = var_screen_info(&self.file)?;
+        self.reset_content_tracking();
         Ok(())
     }
 }
@@ -165,7 +275,7 @@ impl KoboFramebuffer1 {
 impl Framebuffer for KoboFramebuffer1 {
     fn set_pixel(&mut self, x: u32, y: u32, color: Color) {
         let c = (self.transform)(x, y, color);
-        (self.set_pixel_rgb)(self, x, y, c.rgb());
+        self.write_pixel(x, y, c);
     }
 
     fn set_blended_pixel(&mut self, x: u32, y: u32, color: Color, alpha: f32) {
@@ -176,10 +286,83 @@ impl Framebuffer for KoboFramebuffer1 {
         let background = Color::from_rgb(&(self.get_pixel_rgb)(self, x, y));
         let interp = background.lerp(color, alpha);
         let c = (self.transform)(x, y, interp);
-        (self.set_pixel_rgb)(self, x, y, c.rgb());
+        self.write_pixel(x, y, c);
+    }
+
+    fn draw_rectangle(&mut self, rect: &Rectangle, color: Color) {
+        if let Some(mut surface) = self.surface() {
+            surface.fill(rect, color);
+            return;
+        }
+        for y in rect.min.y..rect.max.y {
+            for x in rect.min.x..rect.max.x {
+                self.set_pixel(x as u32, y as u32, color);
+            }
+        }
+    }
+
+    fn draw_pixmap(&mut self, pixmap: &Pixmap, pt: Point) {
+        self.draw_framed_pixmap(pixmap, &pixmap.rect(), pt);
+    }
+
+    fn draw_framed_pixmap(&mut self, pixmap: &Pixmap, rect: &Rectangle, pt: Point) {
+        self.draw_framed_pixmap_contrast(pixmap, rect, pt, 1.0, 0.0);
+    }
+
+    fn draw_framed_pixmap_contrast(
+        &mut self,
+        pixmap: &Pixmap,
+        rect: &Rectangle,
+        pt: Point,
+        exponent: f32,
+        gray: f32,
+    ) {
+        let curve = contrast_curve(exponent, gray);
+        if let Some(mut surface) = self.surface() {
+            surface.copy(pixmap, rect, pt, curve.as_ref());
+            return;
+        }
+        for y in rect.min.y..rect.max.y {
+            for x in rect.min.x..rect.max.x {
+                let px = x - rect.min.x + pt.x;
+                let py = y - rect.min.y + pt.y;
+                let mut color = pixmap.get_pixel(x as u32, y as u32);
+                if let Some(curve) = &curve {
+                    color = color.apply(|component| curve[component as usize]);
+                }
+                self.set_pixel(px as u32, py as u32, color);
+            }
+        }
+    }
+
+    fn draw_mask(
+        &mut self,
+        coverage: &[u8],
+        pitch: usize,
+        dims: (u32, u32),
+        position: Point,
+        color: Color,
+    ) {
+        if let Some(mut surface) = self.surface() {
+            surface.draw_mask(coverage, pitch, dims, position, color);
+            return;
+        }
+        for y in 0..dims.1 {
+            let row = &coverage[y as usize * pitch..][..dims.0 as usize];
+            for (x, &level) in row.iter().enumerate() {
+                if level > 0 {
+                    let pt = position + pt!(x as i32, y as i32);
+                    self.set_blended_pixel(pt.x as u32, pt.y as u32, color, level as f32 / 255.0);
+                }
+            }
+        }
     }
 
     fn invert_region(&mut self, rect: &Rectangle) {
+        if let Some(mut surface) = self.surface() {
+            surface.invert(rect);
+            return;
+        }
         for y in rect.min.y..rect.max.y {
             for x in rect.min.x..rect.max.x {
                 let rgb = (self.get_pixel_rgb)(self, x as u32, y as u32);
@@ -190,6 +373,10 @@ impl Framebuffer for KoboFramebuffer1 {
     }
 
     fn shift_region(&mut self, rect: &Rectangle, drift: u8) {
+        if let Some(mut surface) = self.surface() {
+            surface.darken(rect, drift);
+            return;
+        }
         for y in rect.min.y..rect.max.y {
             for x in rect.min.x..rect.max.x {
                 let rgb = (self.get_pixel_rgb)(self, x as u32, y as u32);
@@ -207,107 +394,39 @@ impl Framebuffer for KoboFramebuffer1 {
     fn update(&mut self, rect: &Rectangle, mode: UpdateMode) -> Result<u32, Error> {
         let update_marker = self.token;
         let mark = self.mark;
-        let color_samples = self.color_samples;
+        let mode = if self.inverted && mode == UpdateMode::Turn {
+            UpdateMode::Partial
+        } else {
+            mode
+        };
         let mut flags = self.flags;
         let mut monochrome = self.monochrome;
         let mut dithered = self.dithered;
 
-        let (update_mode, mut waveform_mode) = match mode {
-            UpdateMode::Gui => (UPDATE_MODE_PARTIAL, WAVEFORM_MODE_AUTO),
-            UpdateMode::Partial => {
-                if mark >= 12 && color_samples > 1 && dithered {
-                    (UPDATE_MODE_FULL, HWTCON_WAVEFORM_MODE_GLRC16)
-                } else if mark >= 11 {
-                    (UPDATE_MODE_PARTIAL, HWTCON_WAVEFORM_MODE_GLR16)
-                } else if mark >= 7 {
-                    (UPDATE_MODE_PARTIAL, NTX_WFM_MODE_GLR16)
-                } else if self.model == crate::device::kobo::Model::Aura {
-                    flags |= EPDC_FLAG_USE_AAD;
-                    (UPDATE_MODE_FULL, NTX_WFM_MODE_GLD16)
-                } else {
-                    (UPDATE_MODE_PARTIAL, WAVEFORM_MODE_AUTO)
-                }
-            }
-            UpdateMode::Full => {
-                monochrome = false;
-                if mark >= 12 && color_samples > 1 && dithered {
-                    (UPDATE_MODE_FULL, HWTCON_WAVEFORM_MODE_GCC16)
-                } else {
-                    (UPDATE_MODE_FULL, NTX_WFM_MODE_GC16)
-                }
-            }
-            UpdateMode::Fast => {
-                if mark >= 11 {
-                    (UPDATE_MODE_PARTIAL, HWTCON_WAVEFORM_MODE_A2)
-                } else {
-                    (UPDATE_MODE_PARTIAL, NTX_WFM_MODE_A2)
-                }
-            }
-            UpdateMode::FastMono => {
-                if mark >= 11 {
-                    flags |= HWTCON_FLAG_FORCE_A2_OUTPUT;
-                    (UPDATE_MODE_PARTIAL, HWTCON_WAVEFORM_MODE_A2)
-                } else {
-                    flags |= EPDC_FLAG_FORCE_MONOCHROME;
-                    (UPDATE_MODE_PARTIAL, NTX_WFM_MODE_A2)
-                }
-            }
-        };
-
-        if monochrome {
-            if mark >= 11 {
-                if waveform_mode != HWTCON_WAVEFORM_MODE_A2 {
-                    waveform_mode = NTX_WFM_MODE_DU;
-                    dithered = true;
-                }
-            } else if mark >= 7 {
-                if waveform_mode != NTX_WFM_MODE_A2 {
-                    waveform_mode = NTX_WFM_MODE_DU;
-                    dithered = true;
-                }
-            } else {
-                waveform_mode = NTX_WFM_MODE_A2;
-            }
-        }
-
-        if self.inverted {
-            if mark >= 11 {
-                if waveform_mode == HWTCON_WAVEFORM_MODE_GLR16 {
-                    waveform_mode = HWTCON_WAVEFORM_MODE_GLKW16;
-                } else if waveform_mode == NTX_WFM_MODE_GC16 {
-                    waveform_mode = HWTCON_WAVEFORM_MODE_GCK16;
-                }
-            } else if mark >= 9 {
-                if waveform_mode == NTX_WFM_MODE_GLR16 {
-                    waveform_mode = NTX_WFM_MODE_GLKW16;
-                } else if waveform_mode == NTX_WFM_MODE_GC16 {
-                    waveform_mode = NTX_WFM_MODE_GCK16;
-                }
-            }
-        }
-
         let result = if mark >= 11 {
-            let mut dither_mode: libc::c_int = 0;
-
-            if dithered {
-                flags |= HWTCON_FLAG_USE_DITHERING;
-                if monochrome {
-                    dither_mode = HWTCON_FLAG_USE_DITHERING_Y8_Y1_S as libc::c_int;
-                } else {
-                    dither_mode = HWTCON_FLAG_USE_DITHERING_Y8_Y4_S as libc::c_int;
-                }
-            }
-
+            let plan = hwtcon::plan(
+                mode,
+                hwtcon::Conditions {
+                    color_panel: mark >= 12 && self.color_samples > 1,
+                    color_content: self.tiles.any(rect),
+                    dithered,
+                    monochrome,
+                    inverted: self.inverted,
+                    bilevel: self.turns.is_bilevel(rect),
+                },
+            );
             let update_data = hwtcon_update_data {
                 update_region: (*rect).into(),
-                waveform_mode,
-                update_mode,
+                waveform_mode: plan.waveform_mode,
+                update_mode: plan.update_mode,
                 update_marker,
-                flags,
-                dither_mode,
+                flags: plan.flags,
+                dither_mode: plan.dither_mode as libc::c_int,
             };
             unsafe { send_update_v3(self.file.as_raw_fd(), &update_data) }
         } else if mark >= 7 {
+            let (update_mode, waveform_mode) =
+                self.mxcfb_modes(mode, &mut flags, &mut monochrome, &mut dithered);
             let mut quant_bit = 0;
             let mut dither_mode = EPDC_FLAG_USE_DITHERING_PASSTHROUGH as libc::c_int;
 
@@ -333,6 +452,8 @@ impl Framebuffer for KoboFramebuffer1 {
             };
             unsafe { send_update_v2(self.file.as_raw_fd(), &update_data) }
         } else {
+            let (update_mode, waveform_mode) =
+                self.mxcfb_modes(mode, &mut flags, &mut monochrome, &mut dithered);
             if monochrome && !dithered {
                 flags |= EPDC_FLAG_FORCE_MONOCHROME;
             }
@@ -348,6 +469,10 @@ impl Framebuffer for KoboFramebuffer1 {
             };
             unsafe { send_update_v1(self.file.as_raw_fd(), &update_data) }
         };
+
+        if mark >= 11 {
+            self.turns.record(rect, mode);
+        }
 
         match result {
             Err(e) => Err(Error::from(e).context("can't send framebuffer update")),
@@ -436,6 +561,10 @@ impl Framebuffer for KoboFramebuffer1 {
         self.var_info.bits_per_pixel
     }
 
+    fn settle(&self) -> Option<Settle> {
+        self.turns.settle()
+    }
+
     fn save(&self, path: &str) -> Result<(), Error> {
         let (width, height) = self.dims();
         let file =
@@ -490,6 +619,7 @@ impl Framebuffer for KoboFramebuffer1 {
         }
 
         self.fix_info = fix_screen_info(&self.file)?;
+        self.reset_content_tracking();
         self.frame_size = (self.var_info.yres * self.fix_info.line_length) as libc::size_t;
 
         info!(
