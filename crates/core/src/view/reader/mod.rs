@@ -9,7 +9,9 @@ mod tool_bar;
 
 use self::bottom_bar::BottomBar;
 use self::margin_cropper::{BUTTON_DIAMETER, MarginCropper};
-use self::prefetch::{PageLayout, Prefetcher, ReadyPage, Request, SharedDocument};
+use self::prefetch::{
+    ChapterPosition, Chapters, PageLayout, Prefetcher, ReadyPage, Request, SharedDocument,
+};
 use self::results_bar::ResultsBar;
 use self::tool_bar::ToolBar;
 use super::top_bar::{TopBar, TopBarVariant};
@@ -734,6 +736,21 @@ impl Reader {
         self.prefetcher.invalidate();
     }
 
+    /// Gets the background work out of the way of a change to the layout.
+    ///
+    /// Returns `false` when the layout has to stay as it is: a running search
+    /// reports locations that a new layout would make wrong.
+    fn prepare_new_layout(&self) -> bool {
+        let is_searching = self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.running.load(AtomicOrdering::Relaxed));
+        if !is_searching {
+            self.prefetcher.supersede();
+        }
+        !is_searching
+    }
+
     /// Returns the location next to `location`, without waiting for the
     /// document if the prefetcher already asked it.
     fn neighbor(&self, location: usize, dir: CycleDir) -> Option<usize> {
@@ -795,7 +812,7 @@ impl Reader {
             if should_record_page_turn(self.current_page, location)
                 && let Some(fp) = self.info.fp
             {
-                self.statistics.record_page_turn(fp);
+                self.statistics.record_page_turn(&context.inhibitor, fp);
             }
 
             self.current_page = location;
@@ -1014,7 +1031,7 @@ impl Reader {
 
         if location_changed {
             if let Some(fp) = self.info.fp {
-                self.statistics.record_page_turn(fp);
+                self.statistics.record_page_turn(&context.inhibitor, fp);
             }
 
             if let Some(ref mut s) = self.search {
@@ -1195,7 +1212,7 @@ impl Reader {
                 if location != current_page
                     && let Some(fp) = self.info.fp
                 {
-                    self.statistics.record_page_turn(fp);
+                    self.statistics.record_page_turn(&context.inhibitor, fp);
                 }
 
                 if let Some(ref mut s) = self.search {
@@ -1336,19 +1353,20 @@ impl Reader {
     fn update_bottom_bar(&mut self, rq: &mut RenderQueue) {
         if let Some(index) = locate::<BottomBar>(self) {
             let current_page = self.current_page;
-            let mut doc = self.doc.lock().unwrap();
-            let rtoc = self.toc().or_else(|| doc.toc());
-            let chapter = rtoc.as_ref().and_then(|toc| doc.chapter(current_page, toc));
-            let title = chapter.map(|(c, _)| c.title.clone()).unwrap_or_default();
-            let progress = chapter.map(|(_, p)| p).unwrap_or_default();
+            let ChapterPosition { title, progress } =
+                self.prefetcher.chapter(current_page).unwrap_or_else(|| {
+                    let mut doc = self.doc.lock().unwrap();
+                    let toc = self.toc().or_else(|| doc.toc());
+                    ChapterPosition::find(doc.as_mut(), current_page, toc.as_deref())
+                });
+            let neighbors = Neighbors {
+                previous_page: self.neighbor(current_page, CycleDir::Previous),
+                next_page: self.neighbor(current_page, CycleDir::Next),
+            };
             let bottom_bar = self.children[index]
                 .as_mut()
                 .downcast_mut::<BottomBar>()
                 .unwrap();
-            let neighbors = Neighbors {
-                previous_page: doc.resolve_location(Location::Previous(current_page)),
-                next_page: doc.resolve_location(Location::Next(current_page)),
-            };
             bottom_bar.update_chapter_label(title, progress, rq);
             bottom_bar.update_page_label(self.current_page, self.pages_count, rq);
             bottom_bar.update_icons(&neighbors, rq);
@@ -1439,12 +1457,12 @@ impl Reader {
         self.noninverted_regions.clear();
         if inverted {
             for chunk in &self.chunks {
-                if let Some((images, _)) = self
-                    .doc
-                    .lock()
-                    .unwrap()
-                    .images(Location::Exact(chunk.location))
-                {
+                let images = self.prefetcher.images(chunk.location).or_else(|| {
+                    let mut doc = self.doc.lock().unwrap();
+                    let (images, _) = doc.images(Location::Exact(chunk.location))?;
+                    Some(images)
+                });
+                if let Some(images) = images {
                     self.noninverted_regions.insert(chunk.location, images);
                 }
             }
@@ -1656,8 +1674,17 @@ impl Reader {
                 shown: (first_location, last_location),
                 dir: self.reading_dir,
                 cached: self.cache.keys().copied().collect(),
+                with_images: context.device.framebuffer().inverted(),
+                chapters: self.wanted_chapters(),
             });
         }
+    }
+
+    fn wanted_chapters(&self) -> Chapters {
+        if locate::<BottomBar>(self).is_none() {
+            return Chapters::Unneeded;
+        }
+        self.toc().map_or(Chapters::FromDocument, Chapters::Known)
     }
 
     fn search(&mut self, text: &str, query: Regex, hub: &Hub, rq: &mut RenderQueue) {
@@ -3311,7 +3338,7 @@ impl Reader {
         rq: &mut RenderQueue,
         context: &mut AppContext,
     ) {
-        if Arc::strong_count(&self.doc) > 1 {
+        if !self.prepare_new_layout() {
             return;
         }
 
@@ -3351,7 +3378,7 @@ impl Reader {
         rq: &mut RenderQueue,
         context: &mut AppContext,
     ) {
-        if Arc::strong_count(&self.doc) > 1 {
+        if !self.prepare_new_layout() {
             return;
         }
 
@@ -3388,7 +3415,7 @@ impl Reader {
         rq: &mut RenderQueue,
         context: &mut AppContext,
     ) {
-        if Arc::strong_count(&self.doc) > 1 {
+        if !self.prepare_new_layout() {
             return;
         }
 
@@ -3425,7 +3452,7 @@ impl Reader {
         rq: &mut RenderQueue,
         context: &mut AppContext,
     ) {
-        if Arc::strong_count(&self.doc) > 1 {
+        if !self.prepare_new_layout() {
             return;
         }
 
@@ -3462,7 +3489,7 @@ impl Reader {
         rq: &mut RenderQueue,
         context: &mut AppContext,
     ) {
-        if Arc::strong_count(&self.doc) > 1 {
+        if !self.prepare_new_layout() {
             return;
         }
 
@@ -4444,12 +4471,15 @@ impl View for Reader {
                     (scale_by_dpi(RECT_DIST_JITTER, context.device.dpi()) as i32).pow(2) as u32;
 
                 for chunk in &self.chunks {
-                    let (links, _) = self
-                        .doc
-                        .lock()
-                        .ok()
-                        .and_then(|mut doc| doc.links(Location::Exact(chunk.location)))
-                        .unwrap_or((Vec::new(), 0));
+                    let links = self
+                        .prefetcher
+                        .links(chunk.location)
+                        .or_else(|| {
+                            let mut doc = self.doc.lock().ok()?;
+                            let (links, _) = doc.links(Location::Exact(chunk.location))?;
+                            Some(links)
+                        })
+                        .unwrap_or_default();
                     for link in links {
                         let rect =
                             (link.rect * chunk.scale).to_rect() - chunk.frame.min + chunk.position;
@@ -4797,6 +4827,7 @@ impl View for Reader {
                     if let Some(ref mut r) = self.info.reader {
                         r.page_names.insert(self.current_page, text.to_string());
                     }
+                    self.prefetcher.invalidate();
                 }
                 self.toggle_keyboard(false, None, hub, rq, context);
                 true
@@ -5285,6 +5316,8 @@ impl View for Reader {
                     }
                     r.cropping_margins.as_mut().map(|c| c.apply(index, scheme))
                 });
+                self.discard_pages();
+                self.update(None, hub, rq, context);
                 true
             }
             Event::Select(EntryId::RemoveCroppings) => {
@@ -5345,6 +5378,7 @@ impl View for Reader {
                 if let Some(ref mut r) = self.info.reader {
                     r.page_names.remove(&self.current_page);
                 }
+                self.prefetcher.invalidate();
                 true
             }
             Event::Select(EntryId::ToggleInverted) => {
@@ -5592,7 +5626,7 @@ impl View for Reader {
             );
         }
 
-        self.prefetcher.launch();
+        self.prefetcher.launch(&context.inhibitor);
     }
 
     fn render_rect(&self, rect: &Rectangle) -> Rectangle {
@@ -5761,6 +5795,7 @@ impl View for Reader {
         self.rect = rect;
 
         if self.reflowable {
+            self.prefetcher.supersede();
             let font_size = self
                 .info
                 .reader
@@ -5806,5 +5841,216 @@ impl View for Reader {
 
     fn id(&self) -> Id {
         self.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::open_documentation;
+    use crate::context::test_helpers::create_test_context;
+    use crate::view::{HubReceiver, hub_channel};
+    use std::time::Duration;
+
+    /// The bundled documentation, opened on a device that has the project's
+    /// fonts.
+    struct Fixture {
+        context: AppContext,
+        reader: Reader,
+        hub: Hub,
+        rq: RenderQueue,
+        _rx: HubReceiver,
+        _root: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let mut context = create_test_context().await;
+            let root = tempfile::tempdir().expect("install root");
+            context.device.set_install_root(root.path());
+            let install_dir = context.device.install_dir();
+            std::fs::create_dir_all(&install_dir).expect("install dir");
+            let fonts =
+                PathBuf::from(std::env::var("TEST_ROOT_DIR").expect("TEST_ROOT_DIR is set"))
+                    .join("fonts");
+            std::os::unix::fs::symlink(fonts, install_dir.join("fonts")).expect("fonts link");
+
+            let (hub, rx) = hub_channel();
+            let rect = context.device.framebuffer().rect();
+            let mut reader = open_documentation(rect, &hub, &mut context)
+                .await
+                .expect("documentation opens");
+            reader.info.reader = Some(ReaderInfo::default());
+            let mut fixture = Fixture {
+                context,
+                reader,
+                hub,
+                rq: RenderQueue::new(),
+                _rx: rx,
+                _root: root,
+            };
+            fixture
+                .reader
+                .update(None, &fixture.hub, &mut fixture.rq, &fixture.context);
+            fixture.draw();
+            fixture
+        }
+
+        /// Draws the reader like the main loop does, which starts preparing
+        /// pages, and returns the update modes that were asked for.
+        fn draw(&mut self) -> Vec<UpdateMode> {
+            let rect = self.reader.rect;
+            self.reader.render(&mut self.context, rect);
+            self.rq.drain().map(|((mode, _), _)| mode).collect()
+        }
+
+        async fn turn(&mut self) -> Vec<UpdateMode> {
+            self.reader
+                .go_to_neighbor(CycleDir::Next, &self.hub, &mut self.rq, &mut self.context)
+                .await;
+            self.draw()
+        }
+
+        fn set_font_size(&mut self, size: f32) {
+            self.reader
+                .set_font_size(size, &self.hub, &mut self.rq, &mut self.context);
+        }
+
+        fn font_size(&self) -> Option<f32> {
+            self.reader.info.reader.as_ref().and_then(|r| r.font_size)
+        }
+
+        async fn send(&mut self, event: Event) {
+            let mut bus = Bus::new();
+            self.reader
+                .handle_event(&event, &self.hub, &mut bus, &mut self.rq, &mut self.context)
+                .await;
+        }
+
+        fn shown_page(&self) -> (usize, Rectangle, Vec<u8>) {
+            let location = self.reader.current_page;
+            let resource = &self.reader.cache[&location];
+            (location, resource.frame, resource.pixmap.data().to_vec())
+        }
+
+        /// Asserts that the page on screen, which may have been prepared in the
+        /// background, is what the document gives for the current layout.
+        fn assert_shown_page_is_up_to_date(&mut self) {
+            let shown = self.shown_page();
+            self.reader.discard_pages();
+            self.reader
+                .update(None, &self.hub, &mut self.rq, &self.context);
+            self.draw();
+            assert!(shown == self.shown_page(), "outdated page {}", shown.0);
+        }
+
+        async fn wait_until_prepared(&self) {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while Arc::strong_count(&self.reader.doc) > 1 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("pages get prepared");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn layout_changes_apply_while_pages_are_prepared() {
+        let mut fixture = Fixture::new().await;
+        for size in [9.0, 12.0, 10.0, 13.0] {
+            fixture.turn().await;
+            fixture.set_font_size(size);
+            assert_eq!(fixture.font_size(), Some(size));
+            fixture.draw();
+            fixture.set_font_size(size + 0.5);
+            assert_eq!(fixture.font_size(), Some(size + 0.5));
+            fixture.draw();
+            fixture.assert_shown_page_is_up_to_date();
+            fixture.wait_until_prepared().await;
+            fixture.turn().await;
+            fixture.assert_shown_page_is_up_to_date();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_pages_are_dropped_when_croppings_or_page_names_change() {
+        let mut fixture = Fixture::new().await;
+        let page = fixture.reader.current_page;
+        let events = [
+            Event::Select(EntryId::ApplyCroppings(page, PageScheme::Any)),
+            Event::Submit(ViewId::NamePageInput, "iv".to_string()),
+            Event::Select(EntryId::RemovePageName),
+        ];
+        for event in events {
+            fixture.draw();
+            fixture.wait_until_prepared().await;
+            let page = fixture.reader.current_page;
+            assert!(fixture.reader.prefetcher.links(page).is_some());
+            fixture.send(event).await;
+            assert!(fixture.reader.prefetcher.links(page).is_none());
+            fixture
+                .reader
+                .update(None, &fixture.hub, &mut fixture.rq, &fixture.context);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn layout_stays_while_a_search_runs() {
+        let mut fixture = Fixture::new().await;
+        fixture.set_font_size(12.0);
+        let search = Search::default();
+        let running = Arc::clone(&search.running);
+        fixture.reader.search = Some(search);
+        fixture.set_font_size(9.0);
+        assert_eq!(fixture.font_size(), Some(12.0));
+
+        running.store(false, AtomicOrdering::Relaxed);
+        fixture.set_font_size(9.0);
+        assert_eq!(fixture.font_size(), Some(9.0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turning_to_a_prepared_page_does_not_wait_for_the_document() {
+        let mut fixture = Fixture::new().await;
+        fixture
+            .reader
+            .toggle_bars(
+                Some(true),
+                &fixture.hub,
+                &mut fixture.rq,
+                &mut fixture.context,
+            )
+            .await;
+        assert!(locate::<BottomBar>(&fixture.reader).is_some());
+        for _ in 0..2 {
+            fixture.turn().await;
+            fixture.wait_until_prepared().await;
+        }
+
+        let page = fixture.reader.current_page;
+        let doc = Arc::clone(&fixture.reader.doc);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let busy = std::thread::spawn(move || {
+            let _doc = doc.lock().unwrap();
+            locked_tx.send(()).ok();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        locked_rx.recv().expect("document gets locked");
+        let start = Instant::now();
+        fixture.turn().await;
+        assert!(start.elapsed() < Duration::from_secs(2), "waited");
+        assert_ne!(fixture.reader.current_page, page);
+        busy.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quick_turns_are_drafts_only_when_enabled() {
+        let mut fixture = Fixture::new().await;
+        for _ in 0..3 {
+            assert_eq!(fixture.turn().await, [UpdateMode::Partial]);
+        }
+        fixture.context.settings.reader.fast_page_turns = true;
+        assert_eq!(fixture.turn().await, [UpdateMode::Turn]);
     }
 }

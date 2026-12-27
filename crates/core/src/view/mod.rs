@@ -448,7 +448,7 @@ pub async fn process_render_queue(
         render(view, wait, &ids, &mut rects, &mut bgs, context, updating).await;
 
         for rect in rects {
-            limit_updates_in_flight(updating, context).await;
+            limit_updates_in_flight(updating, &rect, context).await;
             match context.device.framebuffer_mut().update(&rect, mode) {
                 Ok(token) => {
                     updating.push(UpdateData {
@@ -471,13 +471,38 @@ pub async fn process_render_queue(
 /// watchdog rebooted it. Normal use stays well below this limit.
 const MAX_UPDATES_IN_FLIGHT: usize = 8;
 
-/// Makes room for another update, waiting for the oldest one if necessary.
-async fn limit_updates_in_flight(updating: &mut Vec<UpdateData>, context: &AppContext) {
+/// The same limit for updates that cover at least half of the screen.
+const MAX_LARGE_UPDATES_IN_FLIGHT: usize = 2;
+
+/// Returns the update to wait for before another one may be sent.
+fn update_in_the_way(
+    updating: &[UpdateData],
+    next: &Rectangle,
+    screen: &Rectangle,
+) -> Option<usize> {
+    let is_large = |rect: &Rectangle| 2 * rect.area() >= screen.area();
+    if updating.len() >= MAX_UPDATES_IN_FLIGHT {
+        return Some(0);
+    }
+    let large = updating.iter().filter(|update| is_large(&update.rect));
+    (is_large(next) && large.count() >= MAX_LARGE_UPDATES_IN_FLIGHT)
+        .then(|| updating.iter().position(|update| is_large(&update.rect)))
+        .flatten()
+}
+
+/// Makes room for an update of `next`, waiting until the driver reports that
+/// earlier ones are done if necessary.
+async fn limit_updates_in_flight(
+    updating: &mut Vec<UpdateData>,
+    next: &Rectangle,
+    context: &AppContext,
+) {
     updating.retain(|update| !update.has_completed());
-    while updating.len() >= MAX_UPDATES_IN_FLIGHT {
-        let oldest = updating.remove(0);
-        if let Err(error) = context.device.framebuffer().wait(oldest.token).await {
-            error!(token = oldest.token, error = %error, "can't wait for the oldest update");
+    let screen = context.device.framebuffer().rect();
+    while let Some(index) = update_in_the_way(updating, next, &screen) {
+        let update = updating.remove(index);
+        if let Err(error) = context.device.framebuffer().wait(update.token).await {
+            error!(token = update.token, error = %error, "can't wait for an earlier update");
         }
     }
 }
@@ -1247,7 +1272,11 @@ pub struct UpdateData {
     pub rect: Rectangle,
 }
 
-pub const MAX_UPDATE_DELAY: Duration = Duration::from_millis(600);
+/// Age after which an update counts as finished without asking the driver.
+///
+/// Several times longer than any update takes, so that a slow one is waited for
+/// instead of being assumed finished.
+pub const MAX_UPDATE_DELAY: Duration = Duration::from_secs(2);
 
 impl UpdateData {
     pub fn has_completed(&self) -> bool {
@@ -1329,6 +1358,21 @@ mod tests {
             time: Instant::now(),
             rect,
         }
+    }
+
+    #[test]
+    fn large_updates_are_limited_more_strictly() {
+        let screen = rect(0, 0, 100, 100);
+        let small = rect(0, 0, 10, 10);
+        let mut updating = vec![update(1, small), update(2, screen)];
+        assert_eq!(update_in_the_way(&updating, &screen, &screen), None);
+
+        updating.push(update(3, screen));
+        assert_eq!(update_in_the_way(&updating, &screen, &screen), Some(1));
+        assert_eq!(update_in_the_way(&updating, &small, &screen), None);
+
+        updating.extend((4..=8).map(|token| update(token, small)));
+        assert_eq!(update_in_the_way(&updating, &small, &screen), Some(0));
     }
 
     #[test]

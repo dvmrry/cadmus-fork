@@ -3,10 +3,12 @@ pub mod models;
 
 use crate::db::Database;
 use crate::db::types::UnixTimestamp;
+use crate::device::inhibitor::{Inhibitor, Kind, SoftSuspendName};
 use crate::helpers::Fp;
 
 use self::db::StatisticsDb;
 use self::models::ReadingEventType;
+use std::sync::Arc;
 use tokio::task::JoinHandle;
 
 pub(crate) fn should_record_page_turn(current_page: usize, target_page: usize) -> bool {
@@ -41,14 +43,22 @@ impl Statistics {
 
     /// Records a page turn without making the page wait for the database.
     ///
-    /// Writing to flash can take longer than drawing the page. The task is
+    /// Writing to flash can take longer than drawing the page. A lease keeps
+    /// the kernel from sleeping on its own until the event is stored. The task is
     /// detached if the reader goes away; closing a book waits for it through
     /// [`record_event`](Self::record_event).
-    pub(crate) fn record_page_turn(&mut self, fp: Fp) {
+    pub(crate) fn record_page_turn(&mut self, inhibitor: &Arc<Inhibitor>, fp: Fp) {
         let db = self.db.clone();
         let previous = self.pending.take();
         let turned_at = UnixTimestamp::now();
+        let inhibitor = Arc::clone(inhibitor);
         self.pending = Some(crate::runtime::spawn(async move {
+            let _lease = inhibitor
+                .acquire(Kind::SoftSuspend, SoftSuspendName::Reader)
+                .await
+                .inspect_err(
+                    |e| tracing::warn!(error = %e, "recording a page turn without a lease"),
+                );
             if let Some(previous) = previous {
                 previous.await.ok();
             }
@@ -125,7 +135,7 @@ mod tests {
         insert_test_book(context.database.pool(), fp).await;
         stats.record_event(fp, ReadingEventType::BookOpened).await;
         for _ in 0..10 {
-            stats.record_page_turn(fp);
+            stats.record_page_turn(&context.inhibitor, fp);
         }
         stats.record_event(fp, ReadingEventType::BookClosed).await;
 

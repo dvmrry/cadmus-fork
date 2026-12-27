@@ -5,9 +5,10 @@
 //! and handed over ready to draw.
 
 use super::{Resource, scaling_factor};
-use crate::document::{BoundedText, Document, Location};
+use crate::device::inhibitor::{Inhibitor, Kind, SoftSuspendName};
+use crate::document::{BoundedText, Document, Location, TocEntry};
 use crate::framebuffer::{Framebuffer as _, Pixmap};
-use crate::geom::{CycleDir, Rectangle};
+use crate::geom::{Boundary, CycleDir, Rectangle};
 use crate::metadata::{CroppingMargins, ZoomMode};
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -19,6 +20,10 @@ pub(super) type SharedDocument = Arc<Mutex<Box<dyn Document>>>;
 /// the document gets it. `Mutex` is not fair: without the pause the worker
 /// would usually take the lock back first.
 const LOCK_HANDOVER: Duration = Duration::from_millis(1);
+
+/// How many pages' links, chapters and neighbors are remembered before those
+/// that aren't close to the current one are forgotten.
+const MAX_KNOWN_PAGES: usize = 100;
 
 /// Everything besides the document that determines how a page looks.
 #[derive(Clone)]
@@ -82,6 +87,46 @@ pub(super) struct ReadyPage {
     pub words: Vec<BoundedText>,
 }
 
+/// What showing or tapping a page needs to know besides its picture.
+#[derive(Default)]
+struct PageDetails {
+    links: Vec<BoundedText>,
+    /// Only looked up for [`Request::with_images`].
+    images: Option<Vec<Boundary>>,
+    /// Only looked up for [`Request::chapters`].
+    chapter: Option<ChapterPosition>,
+}
+
+/// Title of the chapter a page belongs to and how far into it the page is.
+///
+/// Both are empty for a page outside of any chapter.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct ChapterPosition {
+    pub title: String,
+    pub progress: f32,
+}
+
+impl ChapterPosition {
+    pub fn find(doc: &mut dyn Document, location: usize, toc: Option<&[TocEntry]>) -> Self {
+        toc.and_then(|toc| doc.chapter(location, toc))
+            .map(|(chapter, progress)| ChapterPosition {
+                title: chapter.title.clone(),
+                progress,
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Where the bottom bar's chapter comes from.
+pub(super) enum Chapters {
+    /// No bottom bar is shown.
+    Unneeded,
+    /// The table of contents kept with the book.
+    Known(Vec<TocEntry>),
+    /// The document has to be asked for its table of contents.
+    FromDocument,
+}
+
 /// The pages to prepare after a page was shown.
 pub(super) struct Request {
     pub doc: SharedDocument,
@@ -92,6 +137,9 @@ pub(super) struct Request {
     pub dir: CycleDir,
     /// Locations the reader already holds.
     pub cached: Vec<usize>,
+    /// Images are drawn differently, so the reader needs to know where they are.
+    pub with_images: bool,
+    pub chapters: Chapters,
 }
 
 #[derive(Default)]
@@ -103,6 +151,31 @@ struct State {
     pending: Option<Request>,
     ready: FxHashMap<usize, ReadyPage>,
     neighbors: FxHashMap<(usize, bool), Option<usize>>,
+    details: FxHashMap<usize, PageDetails>,
+}
+
+impl State {
+    /// Keeps what is known about pages from growing with the length of the
+    /// book.
+    fn forget_distant_pages(&mut self, request: &Request) {
+        if self.details.len() <= MAX_KNOWN_PAGES && self.neighbors.len() <= 2 * MAX_KNOWN_PAGES {
+            return;
+        }
+        let State {
+            ready,
+            neighbors,
+            details,
+            ..
+        } = self;
+        let is_near = |location: &usize| {
+            *location == request.shown.0
+                || *location == request.shown.1
+                || request.cached.contains(location)
+                || ready.contains_key(location)
+        };
+        neighbors.retain(|(location, _), _| is_near(location));
+        details.retain(|location, _| is_near(location));
+    }
 }
 
 /// Renders pages near the current one in the background.
@@ -116,15 +189,28 @@ pub(super) struct Prefetcher {
 }
 
 impl Prefetcher {
+    /// Asks the current work to stop after the page it is on.
+    ///
+    /// To be called before waiting for the document. Pages that are ready stay
+    /// available.
+    pub fn supersede(&self) {
+        lock(&self.state).ticket += 1;
+    }
+
     /// Replaces the pages to prepare.
     pub fn request(&self, request: Request) {
         let mut state = lock(&self.state);
         state.ticket += 1;
+        state.forget_distant_pages(&request);
         state.pending = Some(request);
     }
 
     /// Starts preparing the last requested pages, if that hasn't begun yet.
-    pub fn launch(&self) {
+    ///
+    /// A lease keeps the kernel from sleeping on its own meanwhile. Putting the
+    /// device to sleep deliberately doesn't wait for this; the work goes on
+    /// after waking up.
+    pub fn launch(&self, inhibitor: &Arc<Inhibitor>) {
         let mut state = lock(&self.state);
         let Some(request) = state.pending.take() else {
             return;
@@ -132,7 +218,16 @@ impl Prefetcher {
         let (epoch, ticket) = (state.epoch, state.ticket);
         drop(state);
         let state = Arc::clone(&self.state);
-        crate::runtime::spawn_blocking(move || prepare(&state, &request, epoch, ticket));
+        let inhibitor = Arc::clone(inhibitor);
+        crate::runtime::spawn(async move {
+            let _lease = inhibitor
+                .acquire(Kind::SoftSuspend, SoftSuspendName::Reader)
+                .await
+                .inspect_err(|e| tracing::warn!(error = %e, "preparing pages without a lease"));
+            crate::runtime::spawn_blocking(move || prepare(&state, request, epoch, ticket))
+                .await
+                .ok();
+        });
     }
 
     /// Hands over every page prepared so far.
@@ -156,6 +251,22 @@ impl Prefetcher {
             .copied()
     }
 
+    /// Returns the links on the page at `location` if they are known.
+    pub fn links(&self, location: usize) -> Option<Vec<BoundedText>> {
+        let state = lock(&self.state);
+        Some(state.details.get(&location)?.links.clone())
+    }
+
+    /// Returns where the images of the page at `location` are, if known.
+    pub fn images(&self, location: usize) -> Option<Vec<Boundary>> {
+        lock(&self.state).details.get(&location)?.images.clone()
+    }
+
+    /// Returns the chapter of the page at `location` if it is known.
+    pub fn chapter(&self, location: usize) -> Option<ChapterPosition> {
+        lock(&self.state).details.get(&location)?.chapter.clone()
+    }
+
     /// Discards every prepared page, including one still being rendered.
     ///
     /// Must be called after anything that changes the look or the numbering of
@@ -166,6 +277,7 @@ impl Prefetcher {
         state.pending = None;
         state.ready.clear();
         state.neighbors.clear();
+        state.details.clear();
     }
 }
 
@@ -184,44 +296,132 @@ fn is_current(state: &Mutex<State>, epoch: u64, ticket: u64) -> bool {
     state.epoch == epoch && state.ticket == ticket
 }
 
-/// Renders the page ahead, the page behind, then the second page ahead.
-fn prepare(state: &Mutex<State>, request: &Request, epoch: u64, ticket: u64) {
-    let (first, last) = request.shown;
-    let back = match request.dir {
+fn opposite(dir: CycleDir) -> CycleDir {
+    match dir {
         CycleDir::Next => CycleDir::Previous,
         CycleDir::Previous => CycleDir::Next,
-    };
+    }
+}
+
+fn resolve_neighbor(doc: &mut dyn Document, from: usize, dir: CycleDir) -> Option<usize> {
+    doc.resolve_location(match dir {
+        CycleDir::Next => Location::Next(from),
+        CycleDir::Previous => Location::Previous(from),
+    })
+}
+
+/// Renders the page ahead, the page behind, then the second page ahead.
+fn prepare(state: &Mutex<State>, mut request: Request, epoch: u64, ticket: u64) {
+    let (first, last) = request.shown;
     let (ahead_from, behind_from) = match request.dir {
         CycleDir::Next => (last, first),
         CycleDir::Previous => (first, last),
     };
+    let dir = request.dir;
 
-    let ahead = prepare_neighbor(state, request, epoch, ticket, ahead_from, request.dir);
-    prepare_neighbor(state, request, epoch, ticket, behind_from, back);
+    prepare_shown(state, &mut request, epoch, ticket);
+    let ahead = prepare_neighbor(state, &mut request, epoch, ticket, ahead_from, dir);
+    prepare_neighbor(
+        state,
+        &mut request,
+        epoch,
+        ticket,
+        behind_from,
+        opposite(dir),
+    );
     if let Some(ahead) = ahead {
-        prepare_neighbor(state, request, epoch, ticket, ahead, request.dir);
+        prepare_neighbor(state, &mut request, epoch, ticket, ahead, dir);
     }
+}
+
+/// Looks up the details of the pages on screen, so that tapping them doesn't
+/// have to wait for the document.
+fn prepare_shown(state: &Mutex<State>, request: &mut Request, epoch: u64, ticket: u64) {
+    let (first, last) = request.shown;
+    let shared = Arc::clone(&request.doc);
+    for location in [Some(first), (last != first).then_some(last)]
+        .into_iter()
+        .flatten()
+    {
+        let Ok(mut doc) = shared.lock() else {
+            return;
+        };
+        if !is_current(state, epoch, ticket) {
+            return;
+        }
+        look_up_details(state, request, epoch, doc.as_mut(), location);
+    }
+}
+
+/// Finds what is missing of the details of the page at `location`.
+fn look_up_details(
+    state: &Mutex<State>,
+    request: &mut Request,
+    epoch: u64,
+    doc: &mut dyn Document,
+    location: usize,
+) {
+    let (is_known, needs_images, needs_chapter) = {
+        let state = lock(state);
+        let known = state.details.get(&location);
+        (
+            known.is_some(),
+            request.with_images && known.is_none_or(|details| details.images.is_none()),
+            !matches!(request.chapters, Chapters::Unneeded)
+                && known.is_none_or(|details| details.chapter.is_none()),
+        )
+    };
+
+    let exact = Location::Exact(location);
+    let links = (!is_known).then(|| doc.links(exact.clone()).map_or_else(Vec::new, |(l, _)| l));
+    let images = needs_images.then(|| doc.images(exact).map_or_else(Vec::new, |(i, _)| i));
+    let chapter = needs_chapter.then(|| {
+        if matches!(request.chapters, Chapters::FromDocument) {
+            request.chapters = Chapters::Known(doc.toc().unwrap_or_default());
+        }
+        let toc = match &request.chapters {
+            Chapters::Known(toc) => Some(toc.as_slice()),
+            Chapters::Unneeded | Chapters::FromDocument => None,
+        };
+        ChapterPosition::find(doc, location, toc)
+    });
+
+    let mut state = lock(state);
+    if state.epoch != epoch {
+        return;
+    }
+    let details = state.details.entry(location).or_default();
+    if let Some(links) = links {
+        details.links = links;
+    }
+    details.images = images.or(details.images.take());
+    details.chapter = chapter.or(details.chapter.take());
 }
 
 fn prepare_neighbor(
     state: &Mutex<State>,
-    request: &Request,
+    request: &mut Request,
     epoch: u64,
     ticket: u64,
     from: usize,
     dir: CycleDir,
 ) -> Option<usize> {
     std::thread::sleep(LOCK_HANDOVER);
-    let mut doc = request.doc.lock().ok()?;
+    let shared = Arc::clone(&request.doc);
+    let mut doc = shared.lock().ok()?;
     if !is_current(state, epoch, ticket) {
         return None;
     }
 
-    let location = doc.resolve_location(match dir {
-        CycleDir::Next => Location::Next(from),
-        CycleDir::Previous => Location::Previous(from),
+    let location = resolve_neighbor(doc.as_mut(), from, dir);
+    let way_back = location.map(|location| {
+        let back = opposite(dir);
+        (
+            (location, back == CycleDir::Next),
+            resolve_neighbor(doc.as_mut(), location, back),
+        )
     });
-    {
+    let is_ready = {
         let mut state = lock(state);
         if state.epoch != epoch {
             return None;
@@ -229,14 +429,18 @@ fn prepare_neighbor(
         state
             .neighbors
             .insert((from, dir == CycleDir::Next), location);
-        if let Some(location) = location
-            && (request.cached.contains(&location) || state.ready.contains_key(&location))
-        {
-            return Some(location);
-        }
-    }
+        state.neighbors.extend(way_back);
+        location.is_some_and(|location| {
+            request.cached.contains(&location) || state.ready.contains_key(&location)
+        })
+    };
 
     let location = location?;
+    look_up_details(state, request, epoch, doc.as_mut(), location);
+    if is_ready {
+        return Some(location);
+    }
+
     let page = ReadyPage {
         resource: request.layout.render(doc.as_mut(), location),
         words: doc
@@ -255,8 +459,7 @@ fn prepare_neighbor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::document::TocEntry;
-    use crate::geom::Boundary;
+    use crate::context::test_helpers::create_test_context;
     use crate::metadata::TextAlign;
 
     /// A document of blank pages that remembers which ones were rendered.
@@ -275,15 +478,20 @@ mod tests {
         }
 
         fn toc(&mut self) -> Option<Vec<TocEntry>> {
-            None
+            Some(vec![TocEntry {
+                title: "Only chapter".to_string(),
+                location: Location::Exact(0),
+                index: 0,
+                children: Vec::new(),
+            }])
         }
 
         fn chapter<'a>(
             &mut self,
-            _offset: usize,
-            _toc: &'a [TocEntry],
+            offset: usize,
+            toc: &'a [TocEntry],
         ) -> Option<(&'a TocEntry, f32)> {
-            None
+            Some((toc.first()?, offset as f32 / self.pages as f32))
         }
 
         fn chapter_relative<'a>(
@@ -308,7 +516,7 @@ mod tests {
         }
 
         fn images(&mut self, _loc: Location) -> Option<(Vec<Boundary>, usize)> {
-            None
+            Some((vec![rect![1, 2, 3, 4].to_boundary()], 0))
         }
 
         fn pixmap(&mut self, loc: Location, scale: f32, samples: usize) -> Option<(Pixmap, usize)> {
@@ -378,6 +586,8 @@ mod tests {
                 shown: (shown, shown),
                 dir,
                 cached: cached.to_vec(),
+                with_images: false,
+                chapters: Chapters::FromDocument,
             });
         }
 
@@ -387,7 +597,7 @@ mod tests {
             let request = state.pending.take().expect("no request");
             let (epoch, ticket) = (state.epoch, state.ticket);
             drop(state);
-            prepare(&self.prefetcher.state, &request, epoch, ticket);
+            prepare(&self.prefetcher.state, request, epoch, ticket);
         }
 
         fn rendered(&self) -> Vec<usize> {
@@ -406,6 +616,21 @@ mod tests {
         backward.request(5, CycleDir::Previous, &[5]);
         backward.run();
         assert_eq!(backward.rendered(), [4, 6, 3]);
+    }
+
+    #[test]
+    fn distant_pages_are_forgotten() {
+        let pages = 3 * MAX_KNOWN_PAGES;
+        let fixture = Fixture::new(pages);
+        for shown in 0..pages {
+            fixture.request(shown, CycleDir::Next, &[shown]);
+            fixture.run();
+            fixture.prefetcher.take_ready();
+            assert!(fixture.prefetcher.links(shown).is_some());
+        }
+        let state = lock(&fixture.prefetcher.state);
+        assert!(state.details.len() <= MAX_KNOWN_PAGES + 4);
+        assert!(state.neighbors.len() <= 2 * MAX_KNOWN_PAGES + 8);
     }
 
     #[test]
@@ -454,6 +679,55 @@ mod tests {
         fixture.prefetcher.invalidate();
         assert!(fixture.prefetcher.take_ready().is_empty());
         assert_eq!(fixture.prefetcher.neighbor(5, CycleDir::Next), None);
+        assert!(fixture.prefetcher.links(6).is_none());
+    }
+
+    #[test]
+    fn a_prepared_page_comes_with_all_a_turn_to_it_needs() {
+        let fixture = Fixture::new(10);
+        fixture.request(5, CycleDir::Next, &[5]);
+        fixture.run();
+
+        let prefetcher = &fixture.prefetcher;
+        assert_eq!(prefetcher.neighbor(6, CycleDir::Next), Some(Some(7)));
+        assert_eq!(prefetcher.neighbor(6, CycleDir::Previous), Some(Some(5)));
+        for location in 4..=7 {
+            assert!(prefetcher.links(location).is_some(), "{location}");
+            let chapter = prefetcher.chapter(location).expect("chapter is known");
+            assert_eq!(chapter.title, "Only chapter");
+            assert_eq!(chapter.progress, location as f32 / 10.0);
+        }
+        assert!(prefetcher.links(8).is_none());
+        assert!(prefetcher.images(6).is_none(), "nobody asked for them");
+    }
+
+    #[test]
+    fn details_wanted_later_are_added_to_known_pages() {
+        let fixture = Fixture::new(10);
+        fixture.request(5, CycleDir::Next, &[5]);
+        fixture.run();
+        fixture.request(5, CycleDir::Next, &[4, 5, 6, 7]);
+        if let Some(request) = lock(&fixture.prefetcher.state).pending.as_mut() {
+            request.with_images = true;
+        }
+        fixture.run();
+
+        assert!(fixture.prefetcher.images(6).is_some());
+        assert!(fixture.prefetcher.chapter(6).is_some());
+        assert_eq!(fixture.rendered(), [6, 4, 7]);
+    }
+
+    #[test]
+    fn superseded_work_keeps_what_is_ready() {
+        let fixture = Fixture::new(10);
+        fixture.request(5, CycleDir::Next, &[5]);
+        fixture.run();
+        fixture.request(6, CycleDir::Next, &[5, 6]);
+        let request = lock(&fixture.prefetcher.state).pending.take().unwrap();
+        fixture.prefetcher.supersede();
+        prepare(&fixture.prefetcher.state, request, 0, 2);
+        assert_eq!(fixture.rendered(), [6, 4, 7]);
+        assert_eq!(fixture.prefetcher.take_ready().len(), 3);
     }
 
     #[test]
@@ -462,16 +736,17 @@ mod tests {
         fixture.request(5, CycleDir::Next, &[5]);
         let request = lock(&fixture.prefetcher.state).pending.take().unwrap();
         fixture.prefetcher.invalidate();
-        prepare(&fixture.prefetcher.state, &request, 0, 1);
+        prepare(&fixture.prefetcher.state, request, 0, 1);
         assert!(fixture.rendered().is_empty());
         assert!(fixture.prefetcher.take_ready().is_empty());
     }
 
     #[tokio::test]
     async fn launching_prepares_pages_in_the_background() {
+        let context = create_test_context().await;
         let fixture = Fixture::new(10);
         fixture.request(5, CycleDir::Next, &[5]);
-        fixture.prefetcher.launch();
+        fixture.prefetcher.launch(&context.inhibitor);
         tokio::time::timeout(Duration::from_secs(10), async {
             while lock(&fixture.prefetcher.state).ready.len() < 3 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
