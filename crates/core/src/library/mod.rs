@@ -9,8 +9,7 @@ mod migrations;
 use crate::db::Database;
 use crate::document::SimpleTocEntry;
 use crate::helpers::{Fingerprint, Fp};
-use crate::library::db::Db as LibraryDb;
-use crate::metadata::sorter;
+use crate::library::db::{Db as LibraryDb, Field};
 use crate::metadata::{BookQuery, Info, ReaderInfo, SimpleStatus, SortMethod};
 use anyhow::{Error, bail, format_err};
 use chrono::Local;
@@ -97,8 +96,8 @@ impl Library {
 
     /// Lists books and direct subdirectories under `prefix` using explicit sort parameters.
     ///
-    /// When no query is active, sorting is delegated to SQLite. When a query is active it
-    /// cannot be expressed in SQL, so books are loaded in full and sorted in Rust.
+    /// SQLite sorts the books. A query cannot be expressed in SQL, so it is
+    /// applied here afterwards.
     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self, query, prefix)))]
     pub async fn list_by<P: AsRef<Path>>(
         &self,
@@ -129,42 +128,17 @@ impl Library {
             return (Vec::new(), dirs);
         }
 
-        let files = if query.is_none() {
-            self.db
-                .page_books(
-                    self.library_id,
-                    relat_prefix,
-                    sort_method,
-                    reverse_order,
-                    i64::MAX,
-                    0,
-                )
-                .await
-                .map_err(|e| {
-                    error!(error = %e, library_id = self.library_id, "failed to list books");
-                })
-                .map(|(books, _)| books)
-                .unwrap_or_default()
-        } else {
-            let cmp = sorter(sort_method);
-            let mut books: Vec<Info> = self
-                .db
-                .list_books_under_prefix(self.library_id, relat_prefix)
-                .await
-                .map_err(|e| {
-                    error!(error = %e, library_id = self.library_id, "failed to list books");
-                })
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|info| query.is_none_or(|q| q.is_match(info)))
-                .collect();
-            if reverse_order {
-                books.sort_by(|a, b| cmp(b, a));
-            } else {
-                books.sort_by(cmp);
-            }
-            books
-        };
+        let mut files = self
+            .db
+            .list_books(self.library_id, relat_prefix, sort_method, reverse_order)
+            .await
+            .map_err(|e| {
+                error!(error = %e, library_id = self.library_id, "failed to list books");
+            })
+            .unwrap_or_default();
+        if let Some(query) = query {
+            files.retain(|info| query.is_match(info));
+        }
 
         (files, dirs)
     }
@@ -181,12 +155,21 @@ impl Library {
             return Ok(PageResult::default());
         }
 
-        if query.is_some() {
-            let (files, _) = self.list(prefix, query, false).await;
-            let total_count = files.len();
-            let start = page.saturating_mul(page_size);
-            let books = files.into_iter().skip(start).take(page_size).collect();
-            return Ok(PageResult { books, total_count });
+        if let Some(query) = query {
+            let matches = self.matches(prefix.as_ref(), Some(query), &[]).await?;
+            let shown: Vec<Fp> = matches
+                .iter()
+                .skip(page.saturating_mul(page_size))
+                .take(page_size)
+                .filter_map(|info| info.fp)
+                .collect();
+            return Ok(PageResult {
+                books: self
+                    .db
+                    .books_by_fingerprints(self.library_id, &shown)
+                    .await?,
+                total_count: matches.len(),
+            });
         }
 
         let relat_prefix = prefix
@@ -212,6 +195,38 @@ impl Library {
             books,
             total_count: total_count as usize,
         })
+    }
+
+    /// Reads `fields` of the books under `prefix` that `query` selects, in shelf
+    /// order.
+    async fn matches(
+        &self,
+        prefix: &Path,
+        query: Option<&BookQuery>,
+        fields: &[Field],
+    ) -> Result<Vec<Info>, Error> {
+        let mut wanted = query.map(Field::read_by).unwrap_or_default();
+        let missing: Vec<Field> = fields
+            .iter()
+            .filter(|field| !wanted.contains(field))
+            .copied()
+            .collect();
+        wanted.extend(missing);
+
+        let mut books = self
+            .db
+            .scan_books(
+                self.library_id,
+                prefix.strip_prefix(&self.home).unwrap_or(prefix),
+                self.sort_method,
+                self.reverse_order,
+                &wanted,
+            )
+            .await?;
+        if let Some(query) = query {
+            books.retain(|info| query.is_match(info));
+        }
+        Ok(books)
     }
 
     /// Finds the next or previous results page where the visible status changes.
@@ -265,7 +280,9 @@ impl Library {
             return Ok(None);
         }
 
-        let (files, _) = self.list(prefix, query, false).await;
+        let files = self
+            .matches(prefix.as_ref(), query, &[Field::ReadingState])
+            .await?;
 
         if files.is_empty() || current_page >= files.len().div_ceil(page_size) {
             return Ok(None);
@@ -685,29 +702,17 @@ impl Library {
     }
 
     pub async fn next_book_after(&self, fp: Fp) -> Option<Info> {
-        let mut books: Vec<Info> = self
-            .db
-            .list_books_under_prefix(self.library_id, Path::new(""))
-            .await
-            .ok()?;
-
-        if books.is_empty() {
-            return None;
-        }
-
-        books.sort_by(|left, right| {
-            let ordering = sorter(self.sort_method)(left, right);
-            if self.reverse_order {
-                ordering.reverse()
-            } else {
-                ordering
-            }
-        });
-
-        let current_index = books
+        let books = self.matches(Path::new(""), None, &[]).await.ok()?;
+        let next = books
             .iter()
-            .position(|candidate| candidate.fp == Some(fp))?;
-        books.into_iter().nth(current_index + 1)
+            .skip_while(|candidate| candidate.fp != Some(fp))
+            .nth(1)?
+            .fp?;
+        self.db
+            .books_by_fingerprints(self.library_id, &[next])
+            .await
+            .ok()?
+            .pop()
     }
 
     pub async fn most_recently_opened_reading_book(&self) -> Option<Info> {
@@ -1873,5 +1878,128 @@ mod tests {
             lib.resolve_fingerprint(Path::new("missing.pdf")).await,
             None
         );
+    }
+
+    /// Every query must see the fields it matches on, although a search loads
+    /// only some of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn search_finds_the_same_books_as_matching_complete_ones() {
+        let mut database = Database::new(":memory:").await.unwrap();
+        database.init_for_test(0).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = Library::new(dir.path(), &database, "Search").await.unwrap();
+
+        let plain = make_info("shelf/plain.pdf", "Plain", Fp::from_u64(1));
+        let mut described = make_info("shelf/other.pdf", "Findme", Fp::from_u64(2));
+        described.subtitle = "Subfind".into();
+        described.author = "Ann Alpha, Bob Beta".into();
+        described.year = "1984".into();
+        described.language = "fr".into();
+        described.publisher = "Press".into();
+        described.series = "Saga".into();
+        described.edition = "Third".into();
+        described.volume = "Seven".into();
+        described.number = "Forty".into();
+        let mut marked = make_info("inbox/marked.pdf", "Marked", Fp::from_u64(3));
+        let reader = ReaderInfo {
+            bookmarks: BTreeSet::from([4]),
+            annotations: vec![crate::metadata::Annotation::default()],
+            ..Default::default()
+        };
+        marked.reader = Some(reader.clone());
+        marked.reader_info = Some(reader);
+        let finished = make_status_info(
+            "inbox/finished.pdf",
+            "Finished",
+            Fp::from_u64(4),
+            SimpleStatus::Finished,
+        );
+        for info in [&plain, &described, &marked, &finished] {
+            library
+                .db
+                .insert_book(library.library_id, info.fp.unwrap(), info)
+                .await
+                .unwrap();
+        }
+        library
+            .db
+            .compute_sort_keys(library.library_id)
+            .await
+            .unwrap();
+        library.set_sort(SortMethod::Title, false);
+
+        let everything = library.list(dir.path(), None, false).await.0;
+        assert_eq!(everything.len(), 4);
+        for text in [
+            "find",
+            "subfind",
+            "beta",
+            "saga",
+            "inbox",
+            "'t findme",
+            "'u subfind",
+            "'a beta",
+            "'y 1984",
+            "'l fr",
+            "'p press",
+            "'s saga",
+            "'e third",
+            "'v seven",
+            "'n forty",
+            "'R",
+            "'N",
+            "'F",
+            "'A",
+            "'!A",
+            "'B",
+            "'!B",
+            "'N plain",
+        ] {
+            let query = BookQuery::new(text).expect("query parses");
+            let expected: Vec<&Info> = everything
+                .iter()
+                .filter(|info| query.is_match(info))
+                .collect();
+            assert!(!expected.is_empty(), "{text} selects something");
+            let found = library.page(dir.path(), Some(&query), 0, 10).await.unwrap();
+            assert_eq!(found.total_count, expected.len(), "{text}");
+            assert_eq!(
+                format!("{:?}", found.books.iter().collect::<Vec<_>>()),
+                format!("{expected:?}"),
+                "{text}"
+            );
+        }
+
+        let query = BookQuery::new("shelf").unwrap();
+        let second = library.page(dir.path(), Some(&query), 1, 1).await.unwrap();
+        assert_eq!(second.total_count, 2);
+        assert_eq!(second.books[0].title, "Plain");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pages_of_books_that_compare_equal_do_not_overlap() {
+        let mut database = Database::new(":memory:").await.unwrap();
+        database.init_for_test(0).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut library = Library::new(dir.path(), &database, "Ties").await.unwrap();
+        for index in 0..9 {
+            let fp = Fp::from_u64(index);
+            let info = make_info(&format!("{index}.pdf"), "Same", fp);
+            library
+                .db
+                .insert_book(library.library_id, fp, &info)
+                .await
+                .unwrap();
+        }
+        for reverse in [false, true] {
+            library.set_sort(SortMethod::Opened, reverse);
+            let mut seen = BTreeSet::new();
+            for page in 0..3 {
+                let result = library.page(dir.path(), None, page, 3).await.unwrap();
+                assert_eq!((result.books.len(), result.total_count), (3, 9));
+                seen.extend(result.books.into_iter().map(|info| info.file.path));
+            }
+            assert_eq!(seen.len(), 9);
+        }
     }
 }

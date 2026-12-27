@@ -255,6 +255,18 @@ impl Database {
             .await
     }
 
+    /// Creates the tables only, for benchmarks that have no device to migrate.
+    #[cfg(feature = "bench")]
+    pub async fn init_schema(&self) -> Result<(), Error> {
+        self.migrate_schema().await
+    }
+
+    async fn migrate_schema(&self) -> Result<(), Error> {
+        self.file
+            .run_migrations(&sqlx::migrate!("./migrations"))
+            .await
+    }
+
     /// Checks integrity and the version gate, restoring a backup when either fails.
     ///
     /// Corruption and downgrade are treated identically: close the pool, restore
@@ -395,16 +407,13 @@ impl Database {
         encryption: &Encryption,
     ) -> Result<(), Error> {
         tracing::info!("running schema migrations");
-        {
-            let migrator = sqlx::migrate!("./migrations");
-            let migrations = self.file.run_migrations(&migrator);
-            #[cfg(feature = "tracing")]
-            let migrations = {
-                use tracing::Instrument as _;
-                migrations.instrument(tracing::info_span!("sqlx_migrations"))
-            };
-            migrations.await?;
-        }
+        let migrations = self.migrate_schema();
+        #[cfg(feature = "tracing")]
+        let migrations = {
+            use tracing::Instrument as _;
+            migrations.instrument(tracing::info_span!("sqlx_migrations"))
+        };
+        migrations.await?;
 
         tracing::info!("running runtime migrations");
         self.migration_runner()

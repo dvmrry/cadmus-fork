@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "\n                SELECT COUNT(*)\n                FROM library_books lb\n                INNER JOIN books b ON b.fingerprint = lb.book_fingerprint\n                WHERE lb.library_id = ?1\n                  AND b.status = 'active'\n                  AND lb.file_path != ''\n                  AND (?2 IS NULL OR lb.file_path = ?2 OR lb.file_path LIKE (?2 || '/%'))\n                ",
+  "describe": {
+    "columns": [
+      {
+        "name": "COUNT(*)",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dcc4aafb72ab3487fed7fb706143313740d61db4a6a11b3cfe87db61cf94370f"
+}
