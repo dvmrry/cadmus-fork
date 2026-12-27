@@ -788,6 +788,8 @@ pub struct ReaderSettings {
     pub dithered_kinds: FxHashSet<FileExtension>,
     pub paragraph_breaker: ParagraphBreakerSettings,
     /// Shows pages turned in quick succession in black and white first.
+    ///
+    /// Off by default: how these drafts look has not been checked on a panel.
     pub fast_page_turns: bool,
     pub refresh_rate: RefreshRateSettings,
 }
@@ -973,7 +975,7 @@ impl Default for ReaderSettings {
             .copied()
             .collect(),
             paragraph_breaker: ParagraphBreakerSettings::default(),
-            fast_page_turns: true,
+            fast_page_turns: false,
             refresh_rate: RefreshRateSettings::default(),
         }
     }

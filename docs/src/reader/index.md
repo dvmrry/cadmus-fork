@@ -53,10 +53,11 @@ Details:
 
 ## Turning pages quickly
 
-When you turn several pages in a row, showing each one in full quality would
+When you turn several pages in a row, showing each one in full quality can
 hold you up. On Kobo devices with a MediaTek processor, such as the Libra
-Colour, Cadmus shows them in plain black and white, and redraws the last one in
-full quality about a second after you stop. Turn this off with
+Colour, Cadmus can show them in plain black and white instead, and redraw the
+last one in full quality about a second after you stop. This is off by default.
+Turn it on with
 [`reader.fast-page-turns`](../settings/index.md#readerfast-page-turns).
 
 ## Related settings

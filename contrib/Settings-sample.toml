@@ -210,9 +210,9 @@ ignore-document-css = false
 # The file extensions of the files that will automatically be dithered
 # when opened for the first time.
 dithered-kinds = ["cbz", "jpg", "png", "jpeg"]
-# Show pages turned in quick succession in black and white first,
+# Whether to show pages turned in quick succession in black and white first,
 # and redraw the last one in full quality after a short pause.
-fast-page-turns = true
+fast-page-turns = false
 
 [reader.paragraph-breaker]
 # The penalty for hyphenated lines. The maximum value is 10_000.

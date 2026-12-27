@@ -503,11 +503,11 @@ Show pages turned in quick succession in plain black and white, which e-ink
 draws faster. The last page is redrawn in full quality about a second after you
 stop. A single page turn always uses full quality. Has an effect only on Kobo
 devices with a MediaTek processor, such as the Libra Colour, and not while
-colors are inverted. Defaults to `true`.
+colors are inverted. Defaults to `false`.
 
 ```toml
 [reader]
-fast-page-turns = true
+fast-page-turns = false
 ```
 
 ### `reader.paragraph-breaker`
