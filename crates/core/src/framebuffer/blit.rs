@@ -36,6 +36,15 @@ impl ChannelOrder {
         OPAQUE | (high as u32) << 16 | (green as u32) << 8 | low as u32
     }
 
+    /// The bytes of a pixel in the order they have in memory.
+    #[inline(always)]
+    fn bytes(self, [red, green, blue]: [u8; 3]) -> [u8; 4] {
+        match self {
+            ChannelOrder::Bgr => [blue, green, red, u8::MAX],
+            ChannelOrder::Rgb => [red, green, blue, u8::MAX],
+        }
+    }
+
     #[inline(always)]
     fn unpack(self, pixel: u32) -> [u8; 3] {
         let [low, green, high, _] = pixel.to_le_bytes();
@@ -44,6 +53,15 @@ impl ChannelOrder {
             ChannelOrder::Rgb => [low, green, high],
         }
     }
+}
+
+/// Views pixels as their bytes.
+///
+/// Copying whole pages this way compiles to NEON's interleaved stores on a
+/// Kobo, which takes a tenth of the instructions that assembling words does.
+fn as_bytes(row: &mut [u32]) -> &mut [[u8; 4]] {
+    let (_, pixels, _) = unsafe { row.align_to_mut::<[u8; 4]>() };
+    pixels
 }
 
 /// A lookup table applied to every colour component while copying.
@@ -148,15 +166,15 @@ impl<'a> Surface<'a> {
             match (self.order, curve) {
                 (ChannelOrder::Bgr, None) => {
                     self.copy_rgb(pixmap, &target, shift, |r, g, b| {
-                        ChannelOrder::Bgr.pack([r, g, b])
+                        ChannelOrder::Bgr.bytes([r, g, b])
                     });
                 }
                 (order, None) => {
-                    self.copy_rgb(pixmap, &target, shift, |r, g, b| order.pack([r, g, b]));
+                    self.copy_rgb(pixmap, &target, shift, |r, g, b| order.bytes([r, g, b]));
                 }
                 (order, Some(curve)) => {
                     self.copy_rgb(pixmap, &target, shift, |r, g, b| {
-                        order.pack([curve[r as usize], curve[g as usize], curve[b as usize]])
+                        order.bytes([curve[r as usize], curve[g as usize], curve[b as usize]])
                     });
                 }
             }
@@ -175,16 +193,17 @@ impl<'a> Surface<'a> {
             let start =
                 (y - shift.y) as usize * pixmap.width as usize + (target.min.x - shift.x) as usize;
             let source = &pixmap.data()[start..start + width];
-            let row = self.row(y, target.min.x, target.max.x);
+            let row = as_bytes(self.row(y, target.min.x, target.max.x));
             match curve {
                 None => {
                     for (pixel, &level) in row.iter_mut().zip(source) {
-                        *pixel = OPAQUE | (level as u32 * 0x0001_0101);
+                        *pixel = [level, level, level, u8::MAX];
                     }
                 }
                 Some(curve) => {
                     for (pixel, &level) in row.iter_mut().zip(source) {
-                        *pixel = OPAQUE | (curve[level as usize] as u32 * 0x0001_0101);
+                        let level = curve[level as usize];
+                        *pixel = [level, level, level, u8::MAX];
                     }
                 }
             }
@@ -197,7 +216,7 @@ impl<'a> Surface<'a> {
         pixmap: &Pixmap,
         target: &Rectangle,
         shift: Point,
-        pack: impl Fn(u8, u8, u8) -> u32,
+        pack: impl Fn(u8, u8, u8) -> [u8; 4],
     ) {
         for cell in ColorTiles::cells(target) {
             let width = cell.width() as usize;
@@ -207,7 +226,7 @@ impl<'a> Surface<'a> {
                     * ((y - shift.y) as usize * pixmap.width as usize
                         + (cell.min.x - shift.x) as usize);
                 let source = &pixmap.data()[start..start + 3 * width];
-                let row = self.row(y, cell.min.x, cell.max.x);
+                let row = as_bytes(self.row(y, cell.min.x, cell.max.x));
                 for (pixel, rgb) in row.iter_mut().zip(source.as_chunks::<3>().0) {
                     let [r, g, b] = *rgb;
                     chroma |= (r ^ g) | (g ^ b);

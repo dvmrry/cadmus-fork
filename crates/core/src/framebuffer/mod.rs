@@ -16,6 +16,7 @@ mod kobo2;
 mod linuxfb_sys;
 #[cfg(any(feature = "kobo", all(docsrs, target_os = "linux")))]
 mod mxcfb_sys;
+mod rounded;
 #[cfg(all(
     feature = "bench",
     any(feature = "kobo", all(docsrs, target_os = "linux"))
@@ -41,6 +42,7 @@ cfg_select! {
     feature = "bench" => { pub use crate::color::{BLACK, Color, WHITE}; }
     _ => { use crate::color::{BLACK, Color, WHITE}; }
 }
+use self::rounded::RoundedRectangle;
 use crate::geom::{BorderSpec, ColorSource, CornerSpec, Vec2};
 use crate::geom::{Point, Rectangle, lerp, nearest_segment_point, surface_area};
 use anyhow::Error;
@@ -358,47 +360,21 @@ pub trait Framebuffer {
     }
 
     fn draw_rounded_rectangle(&mut self, rect: &Rectangle, corners: &CornerSpec, color: Color) {
-        let (nw, ne, se, sw) = match *corners {
-            CornerSpec::Uniform(v) => (v, v, v, v),
-            CornerSpec::North(v) => (v, v, 0, 0),
-            CornerSpec::East(v) => (0, v, v, 0),
-            CornerSpec::South(v) => (0, 0, v, v),
-            CornerSpec::West(v) => (v, 0, 0, v),
-            CornerSpec::Detailed {
-                north_west,
-                north_east,
-                south_east,
-                south_west,
-            } => (north_west, north_east, south_east, south_west),
-        };
-        let nw_c = rect.min + nw;
-        let ne_c = pt!(rect.max.x - ne, rect.min.y + ne);
-        let se_c = rect.max - se;
-        let sw_c = pt!(rect.min.x + sw, rect.max.y - sw);
-        for y in rect.min.y..rect.max.y {
-            for x in rect.min.x..rect.max.x {
-                let mut alpha = 1.0;
-                let mut pole = None;
-                if x < nw_c.x && y < nw_c.y {
-                    pole = Some((nw_c, nw));
-                } else if x >= ne_c.x && y < ne_c.y {
-                    pole = Some((ne_c, ne));
-                } else if x >= se_c.x && y >= se_c.y {
-                    pole = Some((se_c, se));
-                } else if x < sw_c.x && y >= sw_c.y {
-                    pole = Some((sw_c, sw));
-                }
-                if let Some((center, radius)) = pole {
-                    let v = vec2!((x - center.x) as f32, (y - center.y) as f32) + 0.5;
-                    let angle = v.angle();
-                    let dist = v.length() - radius as f32;
-                    alpha = surface_area(dist, angle);
-                }
-                self.set_blended_pixel(x as u32, y as u32, color, alpha);
-            }
+        let shape = RoundedRectangle::new(rect, corners);
+        let parts = shape.parts();
+        for part in &parts.straight {
+            self.draw_rectangle(part, color);
+        }
+        for (x, y) in parts.rounded.iter().flat_map(Rectangle::pixels) {
+            self.set_blended_pixel(x as u32, y as u32, color, shape.coverage(x, y));
         }
     }
 
+    /// Draws a filled rectangle with rounded corners and a border.
+    ///
+    /// Only the corners need work per pixel when `color` is the same
+    /// everywhere, which matters for menus and dialogs that cover much of the
+    /// screen.
     fn draw_rounded_rectangle_with_border(
         &mut self,
         rect: &Rectangle,
@@ -406,68 +382,34 @@ pub trait Framebuffer {
         border: &BorderSpec,
         color: &dyn ColorSource,
     ) {
-        let (nw, ne, se, sw) = match *corners {
-            CornerSpec::Uniform(v) => (v, v, v, v),
-            CornerSpec::North(v) => (v, v, 0, 0),
-            CornerSpec::East(v) => (0, v, v, 0),
-            CornerSpec::South(v) => (0, 0, v, v),
-            CornerSpec::West(v) => (v, 0, 0, v),
-            CornerSpec::Detailed {
-                north_west,
-                north_east,
-                south_east,
-                south_west,
-            } => (north_west, north_east, south_east, south_west),
-        };
-
-        let BorderSpec {
-            thickness: border_thickness,
-            color: border_color,
-        } = *border;
-        let nw_c = rect.min + nw;
-        let ne_c = pt!(rect.max.x - ne, rect.min.y + ne);
-        let se_c = rect.max - se;
-        let sw_c = pt!(rect.min.x + sw, rect.max.y - sw);
-
-        for y in rect.min.y..rect.max.y {
-            for x in rect.min.x..rect.max.x {
-                let mut alpha = 1.0;
-                let mut pole = None;
-                let mut color = color.color(x, y);
-                if x < nw_c.x && y < nw_c.y {
-                    pole = Some((nw_c, nw));
-                } else if x >= ne_c.x && y < ne_c.y {
-                    pole = Some((ne_c, ne));
-                } else if x >= se_c.x && y >= se_c.y {
-                    pole = Some((se_c, se));
-                } else if x < sw_c.x && y >= sw_c.y {
-                    pole = Some((sw_c, sw));
-                }
-                if let Some((center, radius)) = pole {
-                    let small_radius = radius - border_thickness as i32;
-                    let mid_radius = 0.5 * (radius as f32 + small_radius as f32);
-                    let v = vec2!((x - center.x) as f32, (y - center.y) as f32) + 0.5;
-                    let angle = v.angle();
-                    let dist = v.length();
-                    if dist < mid_radius {
-                        let delta_dist = small_radius as f32 - dist;
-                        alpha = surface_area(delta_dist, angle);
-                        color = color.lerp(border_color, alpha);
-                        alpha = 1.0;
-                    } else {
-                        let delta_dist = dist - radius as f32;
-                        color = border_color;
-                        alpha = surface_area(delta_dist, angle);
-                    }
-                } else if x < rect.min.x + border_thickness as i32
-                    || x >= rect.max.x - border_thickness as i32
-                    || y < rect.min.y + border_thickness as i32
-                    || y >= rect.max.y - border_thickness as i32
-                {
-                    color = border_color;
-                }
+        let shape = RoundedRectangle::new(rect, corners);
+        let Some(fill) = color.uniform() else {
+            for (x, y) in rect.pixels() {
+                let (color, alpha) = shape.bordered_pixel(x, y, border, color.color(x, y));
                 self.set_blended_pixel(x as u32, y as u32, color, alpha);
             }
+            return;
+        };
+
+        let inner = shape.inside_border(border);
+        let parts = shape.parts();
+        for part in &parts.straight {
+            match part
+                .intersection(&inner)
+                .filter(|filled| !filled.is_empty())
+            {
+                Some(filled) => {
+                    self.draw_rectangle(&filled, fill);
+                    for edge in part.around(&filled) {
+                        self.draw_rectangle(&edge, border.color);
+                    }
+                }
+                None => self.draw_rectangle(part, border.color),
+            }
+        }
+        for (x, y) in parts.rounded.iter().flat_map(Rectangle::pixels) {
+            let (color, alpha) = shape.bordered_pixel(x, y, border, fill);
+            self.set_blended_pixel(x as u32, y as u32, color, alpha);
         }
     }
 

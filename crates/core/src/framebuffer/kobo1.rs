@@ -150,6 +150,76 @@ impl KoboFramebuffer1 {
         }
     }
 
+    /// Builds a 32-bit framebuffer over anonymous memory, for tests and benchmarks.
+    ///
+    /// Drawing runs the same code as on the panel. Updates fail, because no
+    /// driver is attached.
+    #[cfg(any(test, feature = "bench"))]
+    pub fn in_memory(
+        width: u32,
+        height: u32,
+        mark: u8,
+        color_samples: usize,
+    ) -> Result<KoboFramebuffer1, Error> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")?;
+        let mut var_info = fb_var_screeninfo {
+            xres: width,
+            yres: height,
+            xres_virtual: width,
+            yres_virtual: height,
+            bits_per_pixel: 32,
+            ..Default::default()
+        };
+        var_info.red.offset = 16;
+        let fix_info = fb_fix_screeninfo {
+            line_length: 4 * width,
+            smem_len: 4 * width * height,
+            ..Default::default()
+        };
+        let frame_size = fix_info.smem_len as libc::size_t;
+        let frame = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                frame_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if frame == libc::MAP_FAILED {
+            return Err(Error::from(io::Error::last_os_error()).context("can't map memory"));
+        }
+        Ok(KoboFramebuffer1 {
+            file: Arc::new(file),
+            frame,
+            frame_size,
+            token: 1,
+            flags: 0,
+            monochrome: false,
+            dithered: false,
+            inverted: false,
+            transform: transform_identity,
+            set_pixel_rgb: set_pixel_rgb_32,
+            get_pixel_rgb: get_pixel_rgb_32,
+            as_rgb: as_rgb_32,
+            red_index: 2,
+            green_index: 1,
+            blue_index: 0,
+            bytes_per_pixel: 4,
+            var_info,
+            fix_info,
+            mark,
+            color_samples,
+            model: crate::device::kobo::Model::LibraColour,
+            tiles: ColorTiles::new(width, height),
+            turns: TurnTracker::default(),
+        })
+    }
+
     /// Seeds the next update marker with a per-invocation baseline for benchmarks.
     ///
     /// Using a fresh baseline keeps markers from earlier runs or other writers
@@ -470,13 +540,12 @@ impl Framebuffer for KoboFramebuffer1 {
             unsafe { send_update_v1(self.file.as_raw_fd(), &update_data) }
         };
 
-        if mark >= 11 {
-            self.turns.record(rect, mode);
-        }
-
         match result {
             Err(e) => Err(Error::from(e).context("can't send framebuffer update")),
             _ => {
+                if mark >= 11 {
+                    self.turns.record(rect, mode);
+                }
                 self.token = self.token.wrapping_add(1);
                 Ok(update_marker)
             }
@@ -833,4 +902,150 @@ fn as_rgb_32(fb: &KoboFramebuffer1) -> Vec<u8> {
         rgb888.extend_from_slice(&[red, green, blue]);
     }
     rgb888
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::{BLACK, WHITE};
+    use crate::geom::{BorderSpec, CornerSpec};
+
+    const WIDTH: u32 = 131;
+    const HEIGHT: u32 = 97;
+    const OFFSET: u32 = 5;
+    const UNTOUCHED: u8 = 0x5A;
+
+    /// A screen that is smaller than its memory and doesn't start at the
+    /// beginning of it.
+    fn panel() -> KoboFramebuffer1 {
+        let mut fb = KoboFramebuffer1::in_memory(WIDTH + 13, HEIGHT + 9, 13, 3).unwrap();
+        let (frame, size) = (fb.frame as *mut u8, fb.frame_size);
+        unsafe { slice::from_raw_parts_mut(frame, size) }.fill(UNTOUCHED);
+        fb.var_info.xres = WIDTH;
+        fb.var_info.yres = HEIGHT;
+        fb.var_info.xoffset = OFFSET;
+        fb.var_info.yoffset = OFFSET;
+        fb.reset_content_tracking();
+        fb
+    }
+
+    fn shown(fb: &KoboFramebuffer1) -> Vec<[u8; 3]> {
+        (0..HEIGHT)
+            .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+            .map(|(x, y)| (fb.get_pixel_rgb)(fb, x, y))
+            .collect()
+    }
+
+    struct Noise(u32);
+
+    impl Noise {
+        fn below(&mut self, limit: u32) -> i32 {
+            self.0 = self.0.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((self.0 >> 16) % limit) as i32
+        }
+
+        fn rect(&mut self) -> Rectangle {
+            let (x, y) = (self.below(WIDTH - 40), self.below(HEIGHT - 40));
+            rect![x, y, x + 25 + self.below(16), y + 25 + self.below(16)]
+        }
+
+        fn color(&mut self) -> Color {
+            let [r, g, b] = std::array::from_fn(|_| self.below(256) as u8);
+            if self.below(2) == 0 {
+                Color::Gray(r)
+            } else {
+                Color::Rgb(r, g, b)
+            }
+        }
+
+        fn pixmap(&mut self) -> Pixmap {
+            let samples = [1, 3][self.below(2) as usize];
+            let mut pixmap = Pixmap::new(40, 40, samples);
+            for value in pixmap.data_mut() {
+                *value = self.below(256) as u8;
+            }
+            pixmap
+        }
+    }
+
+    fn paint(fb: &mut dyn Framebuffer, noise: &mut Noise) {
+        let rect = noise.rect();
+        let color = noise.color();
+        match noise.below(6) {
+            0 => fb.draw_rectangle(&rect, color),
+            1 => {
+                let pixmap = noise.pixmap();
+                let exponent = [1.0, 1.8][noise.below(2) as usize];
+                let frame = rect![0, 0, rect.width() as i32, rect.height() as i32];
+                fb.draw_framed_pixmap_contrast(&pixmap, &frame, rect.min, exponent, 200.0);
+            }
+            2 => fb.invert_region(&rect),
+            3 => fb.shift_region(&rect, noise.below(256) as u8),
+            4 => {
+                let border = BorderSpec {
+                    thickness: noise.below(9) as u16,
+                    color: BLACK,
+                };
+                fb.draw_rounded_rectangle_with_border(
+                    &rect,
+                    &CornerSpec::Uniform(noise.below(12)),
+                    &border,
+                    &color,
+                );
+            }
+            _ => {
+                let mask: Vec<u8> = (0..400).map(|_| noise.below(256) as u8).collect();
+                fb.draw_mask(&mask, 20, (18, 20), rect.min, color);
+            }
+        }
+    }
+
+    #[test]
+    fn drawing_matches_the_generic_versions() {
+        let mut fb = panel();
+        let mut reference = Pixmap::new(WIDTH, HEIGHT, 3);
+        fb.draw_rectangle(&reference.rect(), WHITE);
+        reference.draw_rectangle(&reference.rect(), WHITE);
+        for step in 0..400 {
+            paint(&mut fb, &mut Noise(step));
+            paint(&mut reference, &mut Noise(step));
+            assert!(
+                shown(&fb).as_flattened() == reference.data(),
+                "step {step} differs"
+            );
+        }
+    }
+
+    #[test]
+    fn drawing_leaves_the_rest_of_the_memory_alone() {
+        let mut fb = panel();
+        fb.draw_rectangle(&rect![-50, -50, 500, 500], BLACK);
+        let pixmap = Pixmap::new(300, 300, 3);
+        fb.draw_pixmap(&pixmap, pt!(-20, -20));
+        let stride = fb.fix_info.line_length as usize / 4;
+        let (columns, rows) = (OFFSET..OFFSET + WIDTH, OFFSET..OFFSET + HEIGHT);
+        for (index, pixel) in fb.as_bytes().chunks(4).enumerate() {
+            let (x, y) = ((index % stride) as u32, (index / stride) as u32);
+            if !columns.contains(&x) || !rows.contains(&y) {
+                assert_eq!(pixel, [UNTOUCHED; 4], "{x}, {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn color_is_never_missed() {
+        let mut fb = panel();
+        fb.draw_rectangle(&rect![0, 0, WIDTH as i32, HEIGHT as i32], WHITE);
+        assert!(!fb.tiles.any(&rect![0, 0, WIDTH as i32, HEIGHT as i32]));
+        for step in 0..400 {
+            paint(&mut fb, &mut Noise(step));
+            for (index, &rgb) in shown(&fb).iter().enumerate() {
+                let (x, y) = (index as i32 % WIDTH as i32, index as i32 / WIDTH as i32);
+                assert!(
+                    !is_colored(rgb) || fb.tiles.any(&rect![x, y, x + 1, y + 1]),
+                    "step {step} at {x}, {y}"
+                );
+            }
+        }
+    }
 }
