@@ -148,6 +148,11 @@ required-features = ["bench"]
 [[bench]]
 name = "page_turn"
 harness = false
+required-features = ["kobo", "bench"]
+
+[[bench]]
+name = "library"
+harness = false
 required-features = ["bench"]
 
 [[bench]]
